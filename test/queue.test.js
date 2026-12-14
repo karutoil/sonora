@@ -783,8 +783,10 @@ test('f: in a room the shared queue cannot be dragged, and the grip says why', a
     await waitForRows(1);
     await browser.eval(`document.querySelector('#page-root .track-row[data-track] [data-action="track-menu"]').click()`);
     await browser.waitFor(`!document.getElementById('context-menu').hidden`, 3000);
+    // In a room the item reads "Add to room queue": the shared queue is the
+    // server's, not this tab's.
     await browser.eval(`[...document.querySelectorAll('#context-menu button')]
-      .find((b) => b.textContent.trim() === 'Add to queue').click()`);
+      .find((b) => ['Add to room queue', 'Add to queue'].includes(b.textContent.trim())).click()`);
     let shared = null;
     for (let i = 0; i < 24; i++) {
       const res = await fetch(`${BASE}/api/rooms/${room.code}/state`, { headers: { cookie } });
@@ -793,7 +795,7 @@ test('f: in a room the shared queue cannot be dragged, and the grip says why', a
       if (ids.includes(PLAYLIST.track.videoId)) { shared = ids; break; }
       await new Promise((r) => setTimeout(r, 150));
     }
-    assert.ok(shared, 'in a room "Add to queue" must reach the shared queue, not just this tab');
+    assert.ok(shared, 'in a room the row menu must reach the shared queue, not just this tab');
     assert.equal(shared.length, TRACKS.length + 1, `the shared queue must have grown by one: ${JSON.stringify(shared)}`);
 
     await browser.eval(`localStorage.removeItem('sonora.room')`);
@@ -1298,5 +1300,131 @@ test('q: a shared-queue removal targets the track, not a stale position', async 
     assert.equal(ids, want, `the shared queue did not lose exactly the chosen track: ${ids}`);
     await browser.eval(`localStorage.removeItem('sonora.room')`);
     assert.deepEqual(await ctx.errors(), [], 'removing a shared queue row logged console errors');
+  });
+});
+
+// ── (r) the in-app "Add a song" sheet ────────────────────────────────────
+// The signed-in half of the same feature: a member adds to the room's shared
+// queue from the room page, through the ordinary song search and the ordinary
+// `queue-add` command. `/api/search` reaches YouTube, so it is stubbed in the
+// page (the harness already answers that route; this only pins the rows).
+
+test('r: a member can add a song to the room from the room page', async (t) => {
+  if (!needBrowser(t)) return;
+  await seedQueue();
+
+  const cookie = await loginCookie();
+  const created = await fetch(`${BASE}/api/rooms`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json', cookie },
+    body: JSON.stringify({ visibility: 'public', control: 'host', queue: TRACKS, index: 0, playing: false }),
+  });
+  if (!created.ok) assert.fail(`room create failed: ${created.status} ${await created.text()}`);
+  const room = await created.json();
+
+  const SHEET_TRACK = {
+    videoId: 'rOOmAd00001', title: 'Sheet Fixture Song', channel: 'Sheet Fixture Channel', durationS: 199,
+  };
+
+  await withPage(browser, BASE, { viewport: VIEW.desktop }, async (ctx) => {
+    await browser.eval(`localStorage.setItem('sonora.room', JSON.stringify({ code: ${JSON.stringify(room.code)}, at: Date.now() }))`);
+    // The room page is a hash route; the remembered room alone only re-attaches
+    // the session, it does not open the page.
+    await browser.goto(`${BASE}/#/room/${room.code}`);
+    await browser.waitFor(`!!document.querySelector('[data-room="${room.code}"]')`, 20_000);
+
+    // The button is offered in the room page's Up next head.
+    const button = await browser.eval(`(() => {
+      const b = document.querySelector('[data-room="${room.code}"] button.room-add-song[data-action="room-add-song"]');
+      return b ? { label: b.textContent.trim() } : null;
+    })()`);
+    assert.ok(button, 'a host-control room still offers its members a way to add a song');
+    assert.match(button.label, /Add a song/, `and says so in words (${button.label})`);
+
+    // Pin the search answer, then open the sheet and type.
+    await browser.eval(`(() => {
+      const pass = window.fetch.bind(window);
+      window.__sheetSearch = [];
+      window.fetch = async (input, init) => {
+        const raw = typeof input === 'string' ? input : (input?.url ?? String(input));
+        let url; try { url = new URL(raw, location.href); } catch { return pass(input, init); }
+        if (url.pathname === '/api/search') {
+          window.__sheetSearch.push({ q: url.searchParams.get('q'), type: url.searchParams.get('type') });
+          return new Response(JSON.stringify({ tracks: [${JSON.stringify(SHEET_TRACK)}] }),
+            { status: 200, headers: { 'content-type': 'application/json' } });
+        }
+        return pass(input, init);
+      };
+    })()`);
+    await browser.eval(`document.querySelector('button.room-add-song[data-action="room-add-song"]').click()`);
+    await browser.waitFor(`!document.getElementById('form-overlay').hidden && !!document.getElementById('room-add-song-q')`, 10_000);
+
+    await browser.eval(`(() => {
+      const el = document.getElementById('room-add-song-q');
+      el.value = 'sheet fixture';
+      el.dispatchEvent(new Event('input', { bubbles: true }));
+    })()`);
+    await browser.waitFor(`!!document.querySelector('#room-add-song-results button.room-add-btn')`, 10_000);
+
+    const searched = await browser.eval(`window.__sheetSearch`);
+    assert.ok(searched.length >= 1, 'the sheet ran a search');
+    assert.equal(searched.at(-1).type, 'song', 'and asked for songs only');
+
+    const row = await browser.eval(`(() => {
+      const b = document.querySelector('#room-add-song-results button.room-add-btn');
+      return { id: b.dataset.id, label: b.textContent.trim(), disabled: b.disabled };
+    })()`);
+    assert.equal(row.id, SHEET_TRACK.videoId, 'the result is offered');
+    assert.equal(row.label, 'Add', 'with an Add button');
+
+    await browser.eval(`document.querySelector('#room-add-song-results button.room-add-btn').click()`);
+    await browser.waitFor(`document.querySelector('#room-add-song-results button.room-add-btn')?.dataset.state === 'added'`, 10_000);
+    assert.equal(await browser.eval(`document.querySelector('#room-add-song-results button.room-add-btn').textContent.trim()`),
+      'Added', 'the button says what happened');
+
+    // The server's room queue really grew.
+    let ids = [];
+    for (let i = 0; i < 24; i++) {
+      const res = await fetch(`${BASE}/api/rooms/${room.code}/state`, { headers: { cookie } });
+      const snap = await res.json().catch(() => null);
+      ids = (snap?.queue ?? []).map((x) => x.videoId);
+      if (ids.includes(SHEET_TRACK.videoId)) break;
+      await new Promise((r) => setTimeout(r, 150));
+    }
+    assert.ok(ids.includes(SHEET_TRACK.videoId),
+      `the shared queue must have grown with the chosen song: ${JSON.stringify(ids)}`);
+    assert.equal(ids.length, TRACKS.length + 1, 'by exactly one');
+
+    // A search that returns a song the room already holds marks it, and it
+    // cannot be added twice.
+    await browser.eval(`(() => {
+      const pass = window.fetch.bind(window);
+      window.__sheetQueries = [];
+      window.fetch = async (input, init) => {
+        const raw = typeof input === 'string' ? input : (input?.url ?? String(input));
+        let url; try { url = new URL(raw, location.href); } catch { return pass(input, init); }
+        if (url.pathname === '/api/search') {
+          window.__sheetQueries.push(url.searchParams.get('q'));
+          return new Response(JSON.stringify({ tracks: [${JSON.stringify(TRACKS[0])}] }),
+            { status: 200, headers: { 'content-type': 'application/json' } });
+        }
+        return pass(input, init);
+      };
+      const el = document.getElementById('room-add-song-q');
+      el.value = 'already queued';
+      el.dispatchEvent(new Event('input', { bubbles: true }));
+    })()`);
+    await browser.waitFor(`(window.__sheetQueries ?? []).includes('already queued')`, 10_000);
+    await browser.waitFor(`!!document.querySelector('#room-add-song-results button.room-add-btn')`, 10_000);
+    const queued = await browser.eval(`(() => {
+      const b = document.querySelector('#room-add-song-results button.room-add-btn');
+      return { id: b.dataset.id, label: b.textContent.trim(), disabled: b.disabled };
+    })()`);
+    assert.equal(queued.id, TRACKS[0].videoId);
+    assert.equal(queued.label, 'In queue', 'a song the room already holds reads In queue');
+    assert.equal(queued.disabled, true, 'and cannot be pressed');
+
+    await browser.eval(`localStorage.removeItem('sonora.room')`);
+    assert.deepEqual(await ctx.errors(), [], 'the add-a-song sheet logged console errors');
   });
 });

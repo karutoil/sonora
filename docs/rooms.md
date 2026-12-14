@@ -24,9 +24,18 @@ so opening it to "anyone with a link" would turn every room into a public audio
 proxy for the whole internet. Instead a public listener gets a **guest cookie**:
 signed with a `guest:`-prefixed HMAC (domain-separated from the session token so
 neither can stand in for the other), room-scoped, 6 hours. It authorizes exactly
-this room's state and the tracks in *this room's queue* — not an arbitrary video
-id, not another room, and not the member API. That boundary is the whole security
-model and it is pinned by tests.
+this room's state, the tracks in *this room's queue*, one bounded song search for
+this room, and one bounded `queue-add` into this room's queue — not an arbitrary
+video id, not another room, and not the member API. That boundary is the whole
+security model and it is pinned by tests.
+
+The search is the one place a guest touches something outside this room, so it
+is bounded on three sides rather than being a search proxy: it answers songs
+only (no artists, albums or playlists), it requires this room's guest cookie, and
+it runs through the same shared cache, in-flight coalescing and per-caller query
+budget as `/api/search`, under a 30-a-minute per-IP limit with the global
+allowlist cleared. A link-holder can therefore find a song to add to the room
+they are already in, and nothing else.
 
 One browser-wide cookie (`sonora_guest`) holds a JSON map of room code → signed
 token, so opening a second room's link in another tab does not evict the first.
@@ -39,9 +48,14 @@ while the visitor reads the track name, so the one tap they make is a plain
 `play()` on a ready element — no second press, and no silent placeholder racing
 a gesture.
 
-A guest is a **listener**: they follow the playhead and cannot move it. A queue
+A guest is a **listener who may add songs**: they follow the playhead, they can
+put a track into the room's queue, and they can never move the playhead. A queue
 belongs to the room; the transport belongs to the people in it. "Anyone can
-listen" must not become "anyone can skip the host's song".
+listen" must not become "anyone can skip the host's song" — so the guest command
+route accepts exactly one `type`, `queue-add`, and refuses everything else with
+`403 GUEST_LISTENER` before it reads any room state. Guests still have no name,
+no roster entry and no membership row: a guest add is anonymous by construction,
+so the state it writes carries no `updatedBy` at all.
 
 A guest can still *see* the queue, and does not have to wait for JavaScript to
 read it: `roomPreview` carries the public room's `queue`, `index`, `positionMs`,
@@ -281,6 +295,8 @@ unknown or malformed code is `404 { code: 'NO_ROOM' }`; an ended room answers
 | GET | `/api/public/rooms/:code/state` | guest snapshot (polling) |
 | GET | `/api/public/rooms/:code/time` | `{ now }` |
 | GET | `/api/public/rooms/:code/events` | SSE, sanitised: no roster, no roles |
+| GET | `/api/public/rooms/:code/search?q=` | songs only → `{ tracks: [{videoId,title,channel,thumb,durationS}], cached }`; `q` trimmed to 100 chars, empty → `400 BAD_INPUT`; 30/minute per IP |
+| POST | `/api/public/rooms/:code/command` | `{ type: 'queue-add', track }` → guest snapshot; anything else → `403 { code: 'GUEST_LISTENER', error: 'Guests can add songs, not control playback.' }`; 30/minute per IP |
 
 A guest snapshot is the same object with `guest: true`, `joined: true`,
 `members: []` (names are not a public-room resource), no `updatedBy`, and a
@@ -288,8 +304,33 @@ A guest snapshot is the same object with `guest: true`, `joined: true`,
 `403 { code: 'NO_GUEST' }` without a valid cookie for that room; the mint answers
 `403 { code: 'PRIVATE' }` for a private room and is itself limited to 60 a minute.
 The token is not a session: it is signed with a different HMAC domain prefix, it
-carries no user id, and it grants nothing beyond this room's snapshot, stream and
-queued audio.
+carries no user id, and it grants nothing beyond this room's snapshot, stream,
+queued audio, song search and `queue-add`.
+
+The two guest routes that reach past the room's own state — `search` and
+`command` — carry the stricter 30-a-minute per-IP limit with `allowList: null`,
+so the global allowlist exemption for non-API requests cannot make them free for
+anyone. The search answers from the same non-personal cache and in-flight
+coalescing as `/api/search`, keyed for its budget per guest IP (`guest:<ip>`)
+rather than per account: a guest has no account to charge, and a shared constant
+would let one visitor spend every other visitor's query allowance. An upstream
+failure answers with the same classified JSON bodies `/api/search` uses
+(`BOT_GATED`, `UPSTREAM_RATE_LIMITED`, `UPSTREAM_TIMEOUT`,
+`UPSTREAM_UNAVAILABLE`, `UPSTREAM_FAILED`) or `429 SEARCH_RATE_LIMITED` when the
+per-caller query budget is spent — never a stack trace and never the upstream
+message.
+
+A guest `queue-add` is the same operation a member's is: `normaliseTrack`
+validation, `409 QUEUE_FULL` at 60 entries, `409 IN_QUEUE` for a duplicate, an
+add into an empty room starts it, and the result is broadcast to every subscriber
+exactly as a member add is (each viewer receiving its own shaped frame). It does
+not go through `applyCommand` — that function's membership check is what keeps
+transport away from strangers — but through `applyGuestCommand`, which closes
+the vocabulary to `queue-add` before reading anything and then runs the very
+same `queueAddTrack` the member path runs, so there is one implementation of
+"what adding a song does". Guests remain unable to `play`, `pause`, `seek`,
+`next` (including `next { auto: true }`), `prev`, `select`, `queue-set` or
+`queue-remove`.
 
 ### Snapshot
 
@@ -379,8 +420,19 @@ struggling.
   same reason: they only ever repeat a fact the room already has (who hosts, how
   many are listening, what is next) and never put words in a person's mouth.
 - **No live streams** — they have no end and no finite duration to sync to.
-- **Guests are listeners, not members.** No name, no roster entry, no commands.
-  The count is honest; the identity is the connection.
+- **Guests are listeners who may add songs, never members.** No name, no roster
+  entry, no membership row, and no transport. The count is honest; the identity
+  is the connection. Adding is allowed because a queue is a suggestion rather
+  than an interruption — the same reason members keep it under `control: 'host'`
+  — and refusing it made the listener page a room you could only watch. Every
+  other command type is `403 GUEST_LISTENER`, decided before any state is read,
+  so no future command can be reached by accident from the guest route.
+- **A guest's search is this room's, not the internet's.** Songs only, this
+  room's guest cookie required, 30 a minute per IP with the global allowlist
+  cleared, and the per-caller query budget charged against the guest's IP. A
+  link-holder who could search freely would turn every public room into an open
+  YouTube search proxy; a link-holder who can find a song to add to the room they
+  are already in cannot.
 - **Six guest rooms per browser** (`GUEST_ROOMS_MAX`). The guest cookie is one
   bounded map, so a browser that keeps opening links cannot grow it without limit;
   the oldest entries are dropped past six.
@@ -406,8 +458,8 @@ audio access.
 
 - `test/rooms.test.js` — HTTP: create/join, the private gate, invites, control
   policy, revision conflicts, end-of-track, the SSE stream, the clock endpoint,
-  and the guest boundary (queued tracks only, no commands, no roster, no
-  cross-site cookie reuse).
+  and the guest boundary (queued tracks only, `queue-add` and nothing else, no
+  roster, no cross-site cookie reuse).
 - `test/rooms-browser.test.js` — real Chromium sessions (skipped when Chromium is
   not installed): two people hear the same second across pause, seek and a track
   change; a stranger meets the private wall; a guest needs exactly one click,

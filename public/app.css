@@ -1208,6 +1208,63 @@ textarea:focus-visible,
 .pick-row span{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .pick-row small{margin-left:auto;color:var(--soft);font-size:10.5px;font-weight:600}
 
+/* ── Listen Together: "Add a song" ─────────────────────────────────────────
+   The room page's own `.room-*` surface is styled in rooms.css; these are the
+   two pieces that live in app.css — the trigger in the Up-next head, and the
+   search sheet, which is an ordinary .form-sheet reusing .pick-list/.pick-row.
+   rooms.css loads after this file, so the head-side wrapper is qualified with
+   its parent to outrank `.room-section-head span`. */
+.room-section-head .room-queue-head-side{display:flex;align-items:center;gap:12px;margin-left:auto}
+.room-add-song{
+  display:inline-flex;align-items:center;gap:6px;min-height:44px;padding:0 12px;
+  border:1px solid var(--line-2);border-radius:var(--r-pill);
+  background:rgba(255,255,255,.04);color:var(--text-2);
+  font-size:11.5px;font-weight:700;letter-spacing:0;white-space:nowrap;cursor:pointer;
+  transition:background var(--dur-1) var(--ease-out),border-color var(--dur-1) var(--ease-out),color var(--dur-1) var(--ease-out)
+}
+.room-add-song:hover{background:var(--accent-soft);border-color:var(--accent-line);color:var(--white)}
+.room-add-song .ico{width:14px;height:14px;color:var(--accent);flex:none}
+.room-add-song:focus-visible{outline:2px solid var(--accent-2);outline-offset:2px}
+
+.room-add-search{display:flex;align-items:flex-start;gap:8px}
+.room-add-search input{margin-top:10px}
+.room-add-search .play-btn{margin-top:10px;min-height:50px;flex:none}
+#room-add-song-results{margin-top:12px;min-height:24px}
+#room-add-song-results .sk-rows{margin-top:0}
+.room-add-empty{margin:0;font-size:12.5px;line-height:1.6;color:var(--soft)}
+.room-add-list{margin-top:0}
+/* The row is not a button here (it holds one), so the picker row's own hover
+   and text styles are kept but its "small" is a second line, not a right-hand
+   meta column. */
+.room-add-row{cursor:default}
+.room-add-row:hover{background:transparent;color:var(--text-2)}
+.room-add-row .cover{flex:none;width:40px;height:40px;border-radius:var(--r-cover)}
+.room-add-row .room-add-text{flex:1;min-width:0}
+.room-add-row .room-add-text strong,
+.room-add-row .room-add-text small{display:block;width:100%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.room-add-row .room-add-text strong{font-size:13px;font-weight:650;color:var(--white)}
+.room-add-row .room-add-text small{margin:2px 0 0;font-size:11.5px;font-weight:500;color:var(--muted)}
+.room-add-row .duration{flex:none;font-size:11.5px;color:var(--soft);font-variant-numeric:tabular-nums}
+.room-add-btn{
+  flex:none;min-width:92px;min-height:44px;padding:0 12px;
+  border:1px solid var(--accent-line);border-radius:var(--r-pill);
+  background:var(--accent-soft);color:var(--accent-2);
+  font-size:12px;font-weight:750;white-space:nowrap;cursor:pointer;
+  transition:background var(--dur-1) var(--ease-out),color var(--dur-1) var(--ease-out),opacity var(--dur-1) var(--ease-out)
+}
+.room-add-btn:hover:not(:disabled){background:var(--accent);color:var(--accent-ink)}
+.room-add-btn:disabled{cursor:default;opacity:.6}
+.room-add-btn[data-state="added"]{border-color:var(--line-2);background:rgba(255,255,255,.04);color:var(--muted);opacity:1}
+.room-add-btn:focus-visible{outline:2px solid var(--accent-2);outline-offset:2px}
+@media (hover:none), (pointer:coarse){
+  .room-add-song{min-height:44px}
+  .room-add-btn{min-height:44px}
+}
+@media (prefers-reduced-motion:reduce){
+  .room-add-song,
+  .room-add-btn{transition:none}
+}
+
 /* spinner for any button that is mid-request */
 .btn-loading{position:relative;color:transparent;pointer-events:none}
 .btn-loading:hover{color:transparent}

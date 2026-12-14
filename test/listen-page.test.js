@@ -54,6 +54,10 @@ const startServer = async () => {
       SONORA_AUDIO_DIR: path.join(DIR, 'audio'),
       SONORA_SECRET: 'listen-page-secret', SONORA_PASSPHRASE: 'hunter2hunter2',
       SONORA_LOG_LEVEL: 'warn', SONORA_POT_PROVIDER: '', SONORA_JS_RUNTIME: '',
+      // The add-song tests below each need their own room and none of them end
+      // theirs; the production ceiling of five would answer TOO_MANY_ROOMS half
+      // way through the file. The ceiling has its own test in rooms.test.js.
+      SONORA_ROOM_MAX_PER_HOST: '40',
     },
     stdio: ['ignore', 'pipe', 'pipe'],
   });
@@ -153,6 +157,124 @@ const view = (b) => b.eval(`({
   overflowX: document.documentElement.scrollWidth - innerWidth,
   errors: window.__errors,
 })`);
+
+// ── the guest add-song panel ────────────────────────────────────────────
+//
+// `/api/public/rooms/:code/search` reaches YouTube, so it is stubbed *inside the
+// page* with the pinned response shape (the same technique test/search-ui.test.js
+// uses for `/api/search`). Every other request — the command POST, the room's
+// own state and stream — still goes to the real server, so "the room's queue
+// really grew" is measured against the server, not against a fixture.
+//
+// `window.__guestSearch` is the scriptable seam: a test sets the next answer (or
+// the next failure) and the stub serves it, counting its own calls.
+
+const ADD_STUB = `(() => {
+  const pass = window.fetch.bind(window);
+  const fx = window.__guestSearch = {
+    calls: [],
+    // { status, body, text, contentType } — served on the next search.
+    next: null,
+    tracks: [],
+    // { status, body } — answered for the next queue-add POST instead of the
+    // server, for the refusals a stale page cannot reach deterministically.
+    command: null,
+  };
+  const answer = () => {
+    fx.calls.push(location.search);
+    if (fx.next) {
+      const n = fx.next;
+      fx.next = null;
+      if (n.text != null) {
+        return new Response(n.text, { status: n.status ?? 500, headers: { 'content-type': n.contentType ?? 'text/plain' } });
+      }
+      return new Response(JSON.stringify(n.body ?? {}), {
+        status: n.status ?? 200, headers: { 'content-type': 'application/json' },
+      });
+    }
+    return new Response(JSON.stringify({ tracks: fx.tracks, cached: false }), {
+      status: 200, headers: { 'content-type': 'application/json' },
+    });
+  };
+  window.fetch = async (input, init) => {
+    const raw = typeof input === 'string' ? input : (input?.url ?? String(input));
+    let url;
+    try { url = new URL(raw, location.href); } catch { return pass(input, init); }
+    const guestRoom = url.pathname.includes('/api/public/rooms/');
+    if (guestRoom && url.pathname.endsWith('/search')) {
+      fx.lastQuery = url.searchParams.get('q');
+      return answer();
+    }
+    if (guestRoom && url.pathname.endsWith('/command') && fx.command) {
+      const c = fx.command;
+      fx.command = null;
+      return new Response(JSON.stringify(c.body ?? {}), {
+        status: c.status ?? 200, headers: { 'content-type': 'application/json' },
+      });
+    }
+    return pass(input, init);
+  };
+  return true;
+})()`;
+
+// Record every textContent write that lands on an add button, and whether the
+// button it lands on is still in the document. `addTrack` used to write its
+// success state to the element the click handed it — which a snapshot-driven
+// repaint of the result list replaces while the POST is in flight — so the
+// guest never saw "Added" at all.
+const WRITE_WATCH = `(() => {
+  window.__addWrites = [];
+  const desc = Object.getOwnPropertyDescriptor(Node.prototype, 'textContent');
+  Object.defineProperty(Node.prototype, 'textContent', {
+    configurable: true,
+    get() { return desc.get.call(this); },
+    set(v) {
+      const btn = this.nodeType === 1
+        ? (this.matches?.('button.add-btn') ? this : this.closest?.('button.add-btn'))
+        : this.parentElement?.closest?.('button.add-btn');
+      if (btn) window.__addWrites.push({ label: String(v), connected: btn.isConnected });
+      desc.set.call(this, v);
+    },
+  });
+  return true;
+})()`;
+
+/** Tracks the stub will return for a query. */
+const RESULT = { videoId: 'fAuT8_dboWo', title: 'Guest Pick', channel: 'Artist Pick', thumb: null, durationS: 180 };
+
+/** Type into the add field and wait until the search it debounces to has settled. */
+const typeQuery = async (b, q) => {
+  await b.eval(`(() => {
+    const el = document.getElementById('listen-add-input');
+    el.value = ${JSON.stringify(q)};
+    el.dispatchEvent(new Event('input', { bubbles: true }));
+  })()`);
+  // The search is debounced by 350 ms and marks the list busy while it runs, so
+  // waiting for a *call* (not for a fixed delay) is what makes this deterministic.
+  await b.waitFor(`(window.__guestSearch?.calls.length ?? 0) > (window.__guestSearch?.settled ?? 0)`, 10_000);
+  await b.eval(`window.__guestSearch.settled = window.__guestSearch.calls.length`);
+  await b.waitFor(`document.getElementById('listen-add-results').getAttribute('aria-busy') !== 'true'`, 10_000);
+};
+
+/** The add panel, as the guest sees it. */
+const addView = (b) => b.eval(`({
+  formHidden: document.getElementById('listen-add-form').hidden,
+  hint: document.getElementById('listen-add-hint').textContent,
+  error: document.getElementById('listen-add-error').hidden ? null : document.getElementById('listen-add-error').textContent,
+  live: document.getElementById('listen-add-live').textContent,
+  rows: [...document.querySelectorAll('#listen-add-results li.add-row')].map((li) => ({
+    id: li.dataset.videoId,
+    title: li.querySelector('strong').textContent,
+    label: li.querySelector('button.add-btn').textContent,
+    disabled: li.querySelector('button.add-btn').disabled,
+  })),
+  errors: window.__errors,
+})`);
+
+const serverQueue = async (cookie, code) => {
+  const res = await fetch(`${BASE}/api/rooms/${code}/state`, { headers: { cookie } });
+  return res.json();
+};
 
 test('the listener page reads as a room: current, up next, played and the facts',
   { skip: !CHROME && 'chromium not installed' }, async () => {
@@ -332,4 +454,330 @@ test('a room that ends leaves the set list readable and says why the sound stopp
     assert.match(ended.error ?? '', /ended/i, `the listener is told why (${ended.error})`);
     assert.equal(ended.rows, 4, 'the set list is still there to read');
     await browser.screenshot(path.join(DIR, 'desktop-ended.png'));
+  });
+
+// ── adding a song as a guest ────────────────────────────────────────────
+// The one thing a guest can do to change the room. What is asserted here is the
+// promise the panel makes to someone who has never seen this page: it is there
+// without hunting for it, it says in words what happened, it never interrupts
+// the music, and it never claims more than the server did.
+
+/** A fresh page with the search stub installed, on a room that is playing. */
+const openAddPage = async (room, { width = 390, height = 844, mobile = true } = {}) => {
+  await browser.viewport({ width, height, mobile });
+  const disposeSearch = await browser.addInitScript(ADD_STUB);
+  const disposeWatch = await browser.addInitScript(WRITE_WATCH);
+  await browser.goto(`${BASE}/l/${room.code}/live`);
+  await browser.waitFor(`!!document.querySelector('#listen-queue .q-row.is-now')`, 20_000);
+  await browser.waitFor(`!document.getElementById('listen-audio').paused`, 30_000);
+  return async () => { await disposeSearch(); await disposeWatch(); };
+};
+
+test('the add panel is on the phone screen without scrolling, and reachable by keyboard',
+  { skip: !CHROME && 'chromium not installed' }, async () => {
+    const cookie = await hostCookie();
+    const room = await createRoom(cookie, {
+      visibility: 'public', control: 'everyone', playing: true, positionMs: 10_000,
+      index: 0, queue: queueOf(3),
+    });
+    const dispose = await openAddPage(room);
+    try {
+      const panel = await browser.eval(`(() => {
+        const box = document.getElementById('listen-add-panel').getBoundingClientRect();
+        const input = document.getElementById('listen-add-input').getBoundingClientRect();
+        const submit = document.getElementById('listen-add-submit').getBoundingClientRect();
+        return {
+          top: box.top, bottom: box.bottom, inputTop: input.top, inputBottom: input.bottom,
+          inputHeight: input.height, submitHeight: submit.height,
+          viewportHeight: innerHeight, scrollY: window.scrollY,
+          placeholder: document.getElementById('listen-add-input').placeholder,
+          labelled: !!document.querySelector('label[for="listen-add-input"]'),
+          live: document.getElementById('listen-add-live').getAttribute('aria-live'),
+          hint: document.getElementById('listen-add-hint').textContent,
+          overflowX: document.documentElement.scrollWidth - innerWidth,
+        };
+      })()`);
+      assert.equal(panel.scrollY, 0, 'measured at the top of the page');
+      assert.ok(panel.top >= 0 && panel.inputBottom <= panel.viewportHeight,
+        `the field is on screen without scrolling (top ${panel.top}, bottom ${panel.inputBottom}, viewport ${panel.viewportHeight})`);
+      assert.ok(panel.inputHeight >= 44 && panel.submitHeight >= 44,
+        `a thumb can hit it (${panel.inputHeight}px / ${panel.submitHeight}px)`);
+      assert.equal(panel.labelled, true, 'the field has a label, not just a placeholder');
+      assert.equal(panel.live, 'polite', 'and a live region to announce what happened');
+      assert.match(panel.hint, /add/i, 'the idle state says what the field is for');
+      assert.equal(panel.overflowX, 0, 'no horizontal scroll at 390px');
+
+      // Keyboard: the field is in the tab order and takes focus, and Enter runs
+      // the search without navigating (a form submit would reload the page).
+      const focusable = await browser.eval(`(() => {
+        const el = document.getElementById('listen-add-input');
+        el.focus();
+        return { active: document.activeElement === el, tabIndex: el.tabIndex, type: el.type };
+      })()`);
+      assert.equal(focusable.active, true, 'the field takes focus');
+      assert.ok(focusable.tabIndex >= 0, 'and is in the tab order');
+      assert.equal(focusable.type, 'search', 'a search field, so Escape is the browser’s own clear');
+      await browser.screenshot(path.join(DIR, 'mobile-add-panel.png'));
+    } finally {
+      await dispose();
+    }
+  });
+
+test('a guest search renders rows, and Add really adds to the room without stopping the music',
+  { skip: !CHROME && 'chromium not installed' }, async () => {
+    const cookie = await hostCookie();
+    const room = await createRoom(cookie, {
+      visibility: 'public', control: 'everyone', playing: true, positionMs: 10_000,
+      index: 0, queue: queueOf(3),
+    });
+    const dispose = await openAddPage(room, { width: 1280, height: 900, mobile: false });
+    try {
+      const before = await serverQueue(cookie, room.code);
+      assert.equal(before.queue.length, 3, 'the room starts with three tracks');
+      await browser.eval(`window.__marker = 'still-here'`);
+      await browser.eval(`window.__guestSearch.tracks = [${JSON.stringify(RESULT)}]`);
+
+      await typeQuery(browser, 'guest pick');
+      const found = await addView(browser);
+      assert.deepEqual(found.rows, [{
+        id: RESULT.videoId, title: RESULT.title, label: 'Add', disabled: false,
+      }], 'the result is offered with an Add button');
+      assert.match(found.hint, /1 song found/, `the hint counts the results (${found.hint})`);
+      assert.equal(await browser.eval(`window.__guestSearch.lastQuery`), 'guest pick',
+        'the query actually reached the search route');
+
+      const audioBefore = await browser.eval(`document.getElementById('listen-audio').currentTime`);
+      await browser.eval(`window.__addWrites = []`);
+      await browser.eval(`document.querySelector('#listen-add-results button.add-btn').click()`);
+      await browser.waitFor(`window.__addWrites.some((w) => w.label === 'Added')`, 10_000);
+
+      // The success state must be written to a button that is still on screen.
+      // Writing it to the element the click captured loses it: the room's live
+      // snapshot repaints the result list while the POST is in flight, so that
+      // element is detached by the time the answer arrives and the guest never
+      // sees the confirmation at all.
+      const writes = await browser.eval(`window.__addWrites`);
+      assert.ok(writes.some((w) => w.label === 'Adding…'), `the in-flight state is shown (${JSON.stringify(writes)})`);
+      const addedWrite = writes.find((w) => w.label === 'Added');
+      assert.ok(addedWrite, `the button says what happened (${JSON.stringify(writes)})`);
+      assert.equal(addedWrite.connected, true,
+        'and it says it on a button the guest can actually see');
+
+      const added = await addView(browser);
+      assert.equal(added.rows[0].disabled, true, 'the row cannot be pressed twice');
+      assert.match(added.live, /Added Guest Pick/, `which is announced (${added.live})`);
+      assert.equal(added.error, null, 'with no error');
+
+      // Once the room's own snapshot confirms the track, the row settles on the
+      // queue's wording — one source of truth, not two.
+      await browser.waitFor(`document.querySelector('#listen-add-results button.add-btn')?.textContent === 'In queue'`, 10_000);
+
+      // The room's real queue, read from the server, grew by exactly one.
+      const after = await serverQueue(cookie, room.code);
+      assert.equal(after.queue.length, before.queue.length + 1, 'the server queue grew by one');
+      assert.equal(after.queue.at(-1).videoId, RESULT.videoId, 'with the track the guest picked');
+
+      // The page did not reload, and playback was not interrupted.
+      assert.equal(await browser.eval(`window.__marker`), 'still-here', 'the page was not rebuilt');
+      const audio = await browser.eval(`({
+        paused: document.getElementById('listen-audio').paused,
+        time: document.getElementById('listen-audio').currentTime,
+        now: document.querySelector('#listen-queue .q-row.is-now strong').textContent,
+      })`);
+      assert.equal(audio.paused, false, 'the music never stopped');
+      assert.ok(audio.time > audioBefore, `and kept advancing (${audioBefore} → ${audio.time})`);
+      assert.equal(audio.now, 'Alpha Song', 'the current track did not change');
+
+      // The queue panel follows the room, so the guest sees their own song.
+      await browser.waitFor(`[...document.querySelectorAll('#listen-queue .q-row strong')]
+        .some((n) => n.textContent === 'Guest Pick')`, 10_000);
+      assert.deepEqual((await view(browser)).errors, [], 'no page errors');
+    } finally {
+      await dispose();
+    }
+  });
+
+test('a result already in the room’s queue reads “In queue” and cannot be added again',
+  { skip: !CHROME && 'chromium not installed' }, async () => {
+    const cookie = await hostCookie();
+    const room = await createRoom(cookie, {
+      visibility: 'public', control: 'everyone', playing: true, positionMs: 10_000,
+      index: 0, queue: queueOf(3),
+    });
+    const dispose = await openAddPage(room, { width: 1280, height: 900, mobile: false });
+    try {
+      // The stub answers with one track the room already has and one it does not.
+      const [queued, fresh] = [TRACKS[1], RESULT];
+      await browser.eval(`window.__guestSearch.tracks = [
+        { videoId: ${JSON.stringify(queued.videoId)}, title: ${JSON.stringify(queued.title)},
+          channel: ${JSON.stringify(queued.channel)}, thumb: null, durationS: ${queued.durationS} },
+        ${JSON.stringify(fresh)},
+      ]`);
+      await typeQuery(browser, 'beta');
+
+      const rows = (await addView(browser)).rows;
+      assert.deepEqual(rows.map((r) => [r.id, r.label, r.disabled]), [
+        [queued.videoId, 'In queue', true],
+        [fresh.videoId, 'Add', false],
+      ], 'the queued song is marked from the room’s own snapshot, and stays usable for the other');
+
+      const before = await serverQueue(cookie, room.code);
+      await browser.eval(`document.querySelector('#listen-add-results button.add-btn[disabled]').click()`);
+      const after = await serverQueue(cookie, room.code);
+      assert.equal(after.rev, before.rev, 'pressing a disabled row sends nothing');
+      assert.deepEqual((await addView(browser)).errors, []);
+    } finally {
+      await dispose();
+    }
+  });
+
+test('every failure the panel can meet is written in words, and Escape clears it',
+  { skip: !CHROME && 'chromium not installed' }, async () => {
+    const cookie = await hostCookie();
+    const room = await createRoom(cookie, {
+      visibility: 'public', control: 'everyone', playing: true, positionMs: 10_000,
+      index: 0, queue: queueOf(3),
+    });
+    const dispose = await openAddPage(room, { width: 1280, height: 900, mobile: false });
+    try {
+      // No matches.
+      await browser.eval(`window.__guestSearch.tracks = []`);
+      await typeQuery(browser, 'nothing at all');
+      let v = await addView(browser);
+      assert.match(v.hint, /No songs found for “nothing at all”/, `no matches says so (${v.hint})`);
+      assert.deepEqual(v.rows, [], 'and offers nothing to press');
+
+      // A rate limit is its own sentence: waiting is the fix, so say so.
+      await browser.eval(`window.__guestSearch.next = { status: 429, body: { error: 'Too many searches.', code: 'SEARCH_RATE_LIMITED' } }`);
+      await typeQuery(browser, 'slow down');
+      v = await addView(browser);
+      assert.match(v.hint, /Too many searches/, `429 is written out (${v.hint})`);
+
+      // A non-JSON 500 must not throw: the page falls back to plain words.
+      await browser.eval(`window.__guestSearch.next = { status: 500, text: '<html>upstream exploded</html>' }`);
+      await typeQuery(browser, 'broken');
+      v = await addView(browser);
+      assert.match(v.hint, /Could not search right now/, `a non-JSON 500 is handled (${v.hint})`);
+      assert.deepEqual(v.errors, [], 'and raised no page error');
+
+      // Escape clears the field and the results, and puts the hint back.
+      await browser.eval(`window.__guestSearch.tracks = [${JSON.stringify(RESULT)}]`);
+      await typeQuery(browser, 'guest pick');
+      assert.equal((await addView(browser)).rows.length, 1);
+      await browser.eval(`(() => {
+        const el = document.getElementById('listen-add-input');
+        el.focus();
+        el.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
+      })()`);
+      v = await addView(browser);
+      assert.equal(await browser.eval(`document.getElementById('listen-add-input').value`), '', 'Escape empties the field');
+      assert.deepEqual(v.rows, [], 'and clears the results');
+      assert.match(v.hint, /Type a song or artist/, `back to the idle hint (${v.hint})`);
+
+      // An add that is refused. IN_QUEUE is answered by the command stub: on a
+      // live page the row for a queued song is already disabled, so the only way
+      // a real client meets this is a race with someone else's add.
+      await browser.eval(`(() => {
+        window.__guestSearch.tracks = [${JSON.stringify(RESULT)}];
+        window.__guestSearch.command = { status: 409, body: { error: 'That track is already in the queue.', code: 'IN_QUEUE' } };
+      })()`);
+      await typeQuery(browser, 'guest pick');
+      await browser.eval(`document.querySelector('#listen-add-results button.add-btn').click()`);
+      await browser.waitFor(`!document.getElementById('listen-add-error').hidden`, 10_000);
+      v = await addView(browser);
+      assert.match(v.error ?? '', /already in the queue/i, `409 IN_QUEUE is written out (${v.error})`);
+      assert.equal(v.rows[0].label, 'In queue', 'and the row now says why it cannot be pressed');
+      assert.equal(v.rows[0].disabled, true, 'and is disabled');
+
+      // QUEUE_FULL comes from the real server, so build a room that is full.
+      const fullRoom = await createRoom(cookie, {
+        visibility: 'public', control: 'everyone', playing: true, positionMs: 0,
+        index: 0,
+        queue: Array.from({ length: 60 }, (_, i) => ({
+          videoId: `${'abcdefghij'[i % 10]}${String(i).padStart(10, '0')}`,
+          title: `Filler ${i}`, channel: 'Filler', durationS: 200,
+        })),
+      });
+      await browser.goto(`${BASE}/l/${fullRoom.code}/live`);
+      await browser.waitFor(`!!document.querySelector('#listen-queue .q-row.is-now')`, 20_000);
+      await browser.eval(`window.__guestSearch.tracks = [${JSON.stringify(RESULT)}]`);
+      await typeQuery(browser, 'one more');
+      await browser.eval(`document.querySelector('#listen-add-results button.add-btn').click()`);
+      await browser.waitFor(`!document.getElementById('listen-add-error').hidden`, 10_000);
+      v = await addView(browser);
+      assert.match(v.error ?? '', /queue is full/i, `409 QUEUE_FULL is written out (${v.error})`);
+      assert.equal(v.rows[0].label, 'Add', 'and the button is usable again — the room, not the song, was the problem');
+      const fullState = await serverQueue(cookie, fullRoom.code);
+      assert.equal(fullState.queue.length, 60, 'the full room stayed full');
+
+      assert.deepEqual(v.errors, [], 'no page errors in any of the states above');
+    } finally {
+      await dispose();
+    }
+  });
+
+test('a room that ends takes the form away and says why',
+  { skip: !CHROME && 'chromium not installed' }, async () => {
+    const cookie = await hostCookie();
+    const room = await createRoom(cookie, {
+      visibility: 'public', control: 'everyone', playing: true, positionMs: 5_000,
+      index: 0, queue: queueOf(3),
+    });
+    const dispose = await openAddPage(room, { width: 1280, height: 900, mobile: false });
+    try {
+      await browser.eval(`window.__guestSearch.tracks = [${JSON.stringify(RESULT)}]`);
+      await typeQuery(browser, 'guest pick');
+      assert.equal((await addView(browser)).rows.length, 1, 'the panel works while the room is live');
+
+      await fetch(`${BASE}/api/rooms/${room.code}`, { method: 'DELETE', headers: { cookie } });
+      await browser.waitFor(`document.getElementById('listen-add-form').hidden === true`, 20_000);
+
+      const v = await addView(browser);
+      assert.equal(v.formHidden, true, 'the form is withdrawn');
+      assert.deepEqual(v.rows, [], 'and its results with it');
+      assert.match(v.hint, /ended/i, `with the reason in words (${v.hint})`);
+      assert.equal(v.error, null, 'and no error banner: this is not a failure the guest caused');
+      assert.deepEqual(v.errors, []);
+    } finally {
+      await dispose();
+    }
+  });
+
+test('the add panel does not overflow a 320px phone',
+  { skip: !CHROME && 'chromium not installed' }, async () => {
+    const cookie = await hostCookie();
+    const room = await createRoom(cookie, {
+      visibility: 'public', control: 'everyone', playing: true, positionMs: 10_000,
+      index: 0, queue: queueOf(3),
+    });
+    const dispose = await openAddPage(room, { width: 320, height: 568 });
+    try {
+      await browser.eval(`window.__guestSearch.tracks = [${JSON.stringify({
+        ...RESULT, title: 'A Really Quite Long Song Title That Should Not Push The Button Off Screen',
+        channel: 'An Equally Long Channel Name',
+      })}]`);
+      await typeQuery(browser, 'long');
+      const narrow = await browser.eval(`(() => {
+        const row = document.querySelector('#listen-add-results li.add-row');
+        const btn = row?.querySelector('button.add-btn');
+        const box = btn?.getBoundingClientRect();
+        return {
+          overflowX: document.documentElement.scrollWidth - innerWidth,
+          rowRight: row?.getBoundingClientRect().right ?? null,
+          buttonRight: box?.right ?? null,
+          buttonLeft: box?.left ?? null,
+          buttonHeight: box?.height ?? null,
+          width: innerWidth,
+        };
+      })()`);
+      assert.equal(narrow.overflowX, 0, 'the page does not scroll sideways');
+      assert.ok(narrow.rowRight <= narrow.width + 0.5, `the row fits (${narrow.rowRight} of ${narrow.width})`);
+      assert.ok(narrow.buttonRight <= narrow.width + 0.5 && narrow.buttonLeft >= 0,
+        'and so does its button, however long the title is');
+      assert.ok(narrow.buttonHeight >= 44, 'which is still a thumb-sized target');
+      await browser.screenshot(path.join(DIR, 'narrow-add-panel.png'));
+      assert.deepEqual((await addView(browser)).errors, []);
+    } finally {
+      await dispose();
+    }
   });

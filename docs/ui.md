@@ -25,7 +25,8 @@ media-session.js    lock-screen / Media Session integration (artSrc, metadata,
                     position state, seekto, keep-alive)
 rooms.css / rooms.js  Listen Together surfaces (namespaced .room-*) and the
                     shared-playhead client: clock offset, drift, commands
-listen.js           the no-account listener page for a public room
+listen.js           the no-account listener page for a public room, including the
+                    guest's add-a-song search panel
 listen-venue.js     optional `?view=venue` view of that room (people, projector,
                     record); lazy-imported by listen.js, never a second player
 notifications.css / notifications.js  the bell: `.notif-*` panel styles, the
@@ -317,6 +318,23 @@ only when the *composition* changes — code, track, queue, roster, policy, stat
 — and patches the sync badge and listener count in place. Without that split, a
 command from someone else would rebuild the page under the host's typing.
 
+**"Add a song" is a sheet, not a menu item.** The `Up next` section head carries
+an `Add a song` button (`data-action="room-add-song"`) beside the track count,
+for every joined member and for the host — queueing stays collaborative even
+when the transport does not, so it is not gated on the control policy. It opens
+an ordinary `.form-sheet` (`aria-label="Add a song to the room"`): a search
+field (`#room-add-song-q`) that runs `GET /api/search?q=…&type=song` on a short
+debounce, results in `#room-add-song-results` (skeleton rows while loading, a
+`.room-add-empty` line for "type something to search", for no matches and for
+every failure — rate limit, already in the queue, queue full, anything else —
+each written in plain words), and
+one `.room-add-btn` per result whose label is the state — `Add` → `Adding…` →
+`Added`, or `In queue` and disabled for anything already in `state.room.queue`.
+Pressing it sends `rooms.command('queue-add', { track })`, the same command the
+row menu's `Add to room queue` sends; there is no second code path and no new
+endpoint. Under `host` control a member can still add — the transport is what
+the host keeps, and `.room-locked` says so in words where the buttons would be.
+
 **"Synced" is a measurement.** The badge shows the real local-vs-room drift:
 `Synced` under 150ms, `Syncing · 0.4s` under a second, `Out of sync · 2.1s` past
 that, and `Paused` when the playhead is paused. A label that is always green is
@@ -357,12 +375,30 @@ server-rendered (`roomPreview` carries `queue`, `index`, `control` and
   history is recoverable, not the point. The header states `N up next · X min
   left`, computed from durations *and the live position*, so "how long is this
   room good for" is answerable without arithmetic.
+- **Adding a song is the one thing a guest can do to the room**, so it sits
+  with the queue rather than behind a menu: `#listen-add-panel` (`.add-panel`)
+  holds a real `role="search"` form — `#listen-add-input` (`Search for a song
+  to add`), `#listen-add-submit` (`Search`), a hint line (`#listen-add-hint`)
+  and an error line (`#listen-add-error`, `role="alert"`). Results render into
+  `#listen-add-results` as `.add-row` items (sleeve, title, `channel · m:ss`)
+  each with its own `.add-btn` that reads `Add`, `Added` or `In queue` — the
+  snapshot, not a second fetch, decides which. A search runs on its own 350ms
+  after the last keystroke *and* on Enter; Escape clears the field and the
+  results and puts the idle hint back. Every state is written in words
+  (`Searching…`, `No songs found for “x”`, `Too many searches — wait a moment
+  and try again.`, `That song is already in the queue.`), and a successful add
+  is announced in a polite live region (`#listen-add-live`) before the room's
+  own `syncNow()` re-read repaints the queue — the panel has one writer.
+  An ended or no-longer-public room closes the form and says why in the hint
+  instead of offering a search that cannot work.
 - **`Up next` on the player side** is the one-glance version for wide screens
   (hidden under 900px, where the queue is directly below); its *See the queue*
   button scrolls and focuses the panel rather than pretending to be a tab.
 - **The room panel** states host, listener count, control policy (`Everyone` /
-  `Host only`) and how long the room has been open — the facts that decide
-  whether to sign in. The guest note lives here, not under the player.
+  `Host only`, labelled `Who can skip`) and how long the room has been open —
+  the facts that decide whether to sign in. The guest note lives here, not under
+  the player, and says in words what a guest may and may not do: add songs,
+  never play, pause or skip.
 - **On a phone the same blocks stack**, and a persistent strip
   (`#listen-mini`: title, `1:56 / 4:00`, mute) appears once the player scrolls
   away, so reading the queue never loses the track. It duplicates state, never
@@ -370,6 +406,14 @@ server-rendered (`roomPreview` carries `queue`, `index`, `control` and
 - **Copy link shares the landing page** (`/l/<code>`), never the `/live` URL the
   tab happens to be on: the landing page carries the Open Graph card and mints a
   fresh guest cookie when its listener page opens.
+
+**What a guest can and cannot do.** A guest follows the room's playhead, hears
+the queue, searches for a song and adds it for everyone; they cannot play,
+pause, skip, reorder or remove, and they have no name in the room. Every word
+on the page is chosen so that is legible without an account: the stage tag reads
+`Guest — no account`, the room panel says who can skip, and the guest note
+spells out both halves. The boundary itself is the server's (`docs/rooms.md`);
+the page only ever shows it.
 
 Three behavioural rules come out of that page and are pinned by tests:
 
@@ -395,6 +439,68 @@ the list under a guest who is reading it.
 **Roster and guests.** Signed-in members render as `.room-person` chips with
 `online` from the stream. Anonymous listeners have no membership row, so the page
 shows an aggregate chip (`+3 listening as guests`) rather than inventing names.
+
+### The venue view
+
+The topbar switch (`#listen-view-player` / `#listen-view-venue`) offers a second
+way to see the same room: an illustrated venue — a brick room with a projector
+screen, a DJ booth, sofas and a crowd — with the room's real state on cards over
+it. `public/listen-venue.js` is imported the first time the toggle is used, so a
+guest who never switches downloads nothing; `?view=venue` opens it for one visit
+without overwriting the remembered choice, and the choice itself persists in
+`localStorage` (`sonora.listen.view`).
+
+It is a **view, never a second player**: it reads exactly the snapshot the player
+view already has, never touches the audio element, issues no commands and
+fetches nothing. What it draws is honest rather than decorative —
+
+- **The crowd is the room's real count**, one figure per listener, capped at 18
+  with a `+N more listening` sign past that; only the host is named (guests have
+  no identity by design, so anonymous listeners are anonymous figures).
+- **The projector** shows the current sleeve, title, artist and the same clock
+  the player draws, so the two views cannot disagree.
+- **The wall is hung with this room's own records** — the sleeves from the queue,
+  current first, never padded and never repeated.
+- **The light follows the record**: the most saturated colour of the current
+  artwork drives `--hue`, which tints the projector glow, the string lights and
+  the floor. A guest can take the wheel with the `Room light` slider and put it
+  back on `Auto`; the choice persists (`sonora.listen.venue`).
+- **Speech bubbles are status, never chat.** Each line is a fact the room
+  already knows (who is hosting, how many are listening, what is up next);
+  nothing is attributed to a person who did not say it. One bubble at a time,
+  and under `prefers-reduced-motion` the rotation stops at a single painted
+  bubble.
+
+The cards over the room are the readable half:
+
+- **Now playing in this room** (`.v-now`): the track and artist, how many people
+  are listening, and the sync chip (`Live` / `Paused` / `—`) whose `title` says
+  whose state it is. On a phone the projector above already carries the title,
+  so the card keeps only the two facts the screen does not say.
+- **The deck** (`.v-deck`) holds `Queue` and `Add a song`. `Queue` opens the
+  room's runway as a read-only card — `Up next in this room — you cannot change
+  it here`, or `That's the last track.` when nothing follows. **`Add a song`** is
+  the way out of a view that has no search field of its own: it presses the
+  page's own `#listen-view-player` switch and then focuses `#listen-add-input`,
+  so the guest lands in the player view with the search field ready. It adds
+  nothing itself and calls nothing new — adding is the player page's job — and
+  if either element is missing it degrades to "the player view is showing"
+  rather than throwing.
+- **The tools** (`.v-tools`): the room style (`Club` / `Concert` /
+  `Living room`), the `Room light` slider with its `Auto` button, and
+  `Back to player view`.
+- **The transport strip** is this device's own volume and mute plus `Share
+  room` — no play, pause, skip or seek, because the playhead belongs to the
+  room.
+- **The gate** (`.v-gate`) redraws the player's "Listen live" overlay on the
+  stage, because the venue hides the column that overlay lives in: a guest whose
+  browser refuses autoplay must still be able to start the room without leaving
+  the view. An ended or invite-only room keeps the gate, since that is where the
+  reason lives, and its button is no longer pressable.
+
+On a phone (`max-width:900px`) the room is shown whole at the top with the cards
+stacked underneath it in flow, so the scene is never cropped to a corner and no
+control is layered over the crowd.
 
 ## Search: four shelves, one request
 
@@ -443,7 +549,9 @@ is playing.
   the reason in its `aria-label`/`title` instead of silently missing.
 - **Add to queue** is a row-menu item (`data-action="queue-add"`) that appends;
   "Play next" still jumps the queue. A song already queued is not added twice —
-  the toast says so. In a room it becomes `rooms.command('queue-add')`.
+  the toast says so. In a room it becomes `rooms.command('queue-add')`, the row
+  menu reads `Add to room queue`, and the room page's own `Add a song` sheet
+  sends the same command.
 
 ## Preferences
 
@@ -531,9 +639,10 @@ the server is the source of truth.
   reload; a stranger meets a wall; and a guest, under a Safari-strict autoplay
   policy, needs one tap, starts at 5% and can move the volume.
 - `test/listen-page.test.js` — the guest page as a *room*: the set list, the
-  played history, the up-next card, the room facts, a host command repainting
-  the queue in place (no reload), the phone's stacked layout and scroll-away
-  strip, and the ended room staying readable.
+  played history, the up-next card, the room facts, the add-a-song search panel
+  and its states, a host command repainting the queue in place (no reload), the
+  phone's stacked layout and scroll-away strip, and the ended room staying
+  readable.
 - `test/listen-venue.test.js` — the opt-in venue view: lazy (costs nothing until
   asked), a view rather than a second player, the real people and queue, no
   chat, remembered across visits, and a blocked-autoplay guest still able to

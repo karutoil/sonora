@@ -40,7 +40,7 @@ import {
 } from './db.js';
 import {
   RoomError, ROOM_CODE, createRoom, joinRoom, leaveRoom, endRoom, updateRoom,
-  inviteUser, uninviteUser, peopleFor, applyCommand, openStream, memberRoster,
+  inviteUser, uninviteUser, peopleFor, applyCommand, applyGuestCommand, openStream, memberRoster,
   viewRoom, expireRooms, roomPreview, publicSnapshot, guestStreamAllowed,
   transferHost, touchRoomPresence,
 } from './rooms.js';
@@ -67,6 +67,7 @@ import {
   planQueueStream, getPlan, openQueueStream, attachSession, getSession,
   sessionNow, playlistFor, readSegment, closeSession, windowSeqs, seqAt,
   ensureSegments, ensureSegment, noteSegmentFetch, maybeReposition,
+  resumeAnchor, tracksForWindow,
 } from './queue-stream.js';
 // The module namespace, for the optional bulk cleanup at shutdown (see close()).
 import * as queueStream from './queue-stream.js';
@@ -326,6 +327,13 @@ const app = Fastify({
   trustProxy: config.trustProxy,
   bodyLimit: 64 * 1024,
 });
+// The queue-stream module serves no route handler of its own but has the most to
+// say about work no request is waiting for (a cut that failed, a session the idle
+// sweeper reaped, a window it could not fill), so it is handed this app's logger
+// once, through its own seam. Without it the locked-phone failures were invisible
+// in the log — which is how the 2026-11-22 incident had to be reconstructed from
+// client reports alone (docs/ios-lock-playback-recovery-plan.md §0.3).
+queueStream.setQueueStreamLogger(app.log);
 
 await app.register(fastifyCookie);
 // Generous: a single track costs several ranged requests, and one phone
@@ -3745,6 +3753,14 @@ app.post('/api/queue-stream/plan', {
   return reply.header('cache-control', 'no-store').send(plan);
 });
 
+/**
+ * How long a live playlist may wait for its missing source files before it
+ * answers `503` instead. The media process is blocked on this response, so the
+ * retry's re-download is bounded: a cold track is worth a moment, not a stall —
+ * the next poll (one segment later) picks the work up again.
+ */
+const EMPTY_WINDOW_RETRY_MS = 4_000;
+
 app.route({
   method: ['GET', 'HEAD', 'DELETE'],
   // The URL ends in `.m3u8` because the engines do: Chromium and WebKit both
@@ -3776,15 +3792,28 @@ app.route({
       return reply.header('content-type', 'application/vnd.apple.mpegurl').send();
     }
     if (req.method === 'DELETE') {
-      closeSession(req.params.token, user.id);
+      closeSession(req.params.token, user.id, 'client');
       return reply.code(204).send();
     }
     let session = getSession(req.params.token, user.id);
+    // Set only when this request had to open the session itself, so that a
+    // teardown-recovery anchor is not mistaken for a client `at` on later polls.
+    let resumedAt = null;
     if (!session) {
       try {
-        const opened = await openQueueStream(plan.tracks, atMs, user.id);
-        session = opened.session;
-        attachSession(req.params.token, session);
+        // A poll of the *same* element load (same `k`) that arrives after the
+        // idle sweeper closed the session resumes where the listener actually
+        // was, not at the query's load position: rewinding the window there is
+        // what left a locked phone with nothing playable and no audio session.
+        // A different `k` is a fresh load whose `at` is the truth (see
+        // resumeAnchor).
+        const anchorMs = resumeAnchor(plan, req.query?.k ?? null, atMs);
+        const opened = await openQueueStream(plan.tracks, anchorMs, user.id);
+        // Two concurrent first polls race here; attachSession keeps the one that
+        // owns the token and tears the loser down, which is what stops the
+        // counters leaking until the account is permanently BUSY.
+        session = await attachSession(req.params.token, opened.session);
+        resumedAt = anchorMs;
       } catch (err) {
         if (err.code === 'BUSY') {
           reply.header('retry-after', '30');
@@ -3798,12 +3827,46 @@ app.route({
     // A new `k` means the client assigned a new `src` (a seek, or a fresh
     // entry): its `at` repositions the window. Polls carry the same `k` and
     // ride the consumption clock instead.
-    maybeReposition(session, atMs, req.query?.k ?? null);
+    maybeReposition(session, resumedAt ?? atMs, req.query?.k ?? null);
     // The window is whatever the listener is about to need; producing it here
     // is what makes a cold open or a far seek start within a segment cut
     // (~0.5 s of encode) rather than waiting for a broadcast to reach it.
     const seqs = windowSeqs(session, sessionNow(session));
-    await ensureSegments(session, seqs);
+    // A playlist a live session cannot fill is the one answer that must never be
+    // sent: `#EXTM3U … #EXT-X-ENDLIST` with no segments reads to the media
+    // process as end-of-stream, and iOS closes the audio session on a natural
+    // end (docs/ios-lock-playback-recovery-plan.md §1(a) A4). Guarded instead of
+    // trusted: an fs error while cutting is a 503 the media process retries, not
+    // a 500 that reads as a server bug.
+    try {
+      await ensureSegments(session, seqs);
+    } catch (err) {
+      req.log.warn({ err: err.message, token: req.params.token }, 'queue-stream playlist failed');
+      reply.header('retry-after', '1');
+      return reply.code(503).type('application/json')
+        .send({ error: 'Stream segments pending.', code: 'PENDING' });
+    }
+    if (!seqs.some((seq) => session.segMeta.has(seq))) {
+      req.log.warn({ token: req.params.token, seqs }, 'queue-stream empty window');
+      // Retry once. A cut usually fails because its source file is gone (the
+      // cache pruned it under a live plan), so re-ensure those first — bounded,
+      // because a cold download is not worth stalling the media process for.
+      const ids = tracksForWindow(session, seqs);
+      await Promise.race([
+        Promise.all(ids.slice(0, 3).map((id) => ensureAudio(id).catch(() => null))),
+        new Promise((resolve) => { const t = setTimeout(resolve, EMPTY_WINDOW_RETRY_MS); t.unref?.(); }),
+      ]);
+      try {
+        await ensureSegments(session, seqs);
+      } catch { /* answered as PENDING below */ }
+    }
+    if (!seqs.some((seq) => session.segMeta.has(seq))) {
+      // Still nothing: 503 + retry-after is a live playlist answer the media
+      // process retries, where ENDLIST-and-empty is a terminal one.
+      reply.header('retry-after', '1');
+      return reply.code(503).type('application/json')
+        .send({ error: 'Stream segments pending.', code: 'PENDING' });
+    }
     return reply
       .header('content-type', 'application/vnd.apple.mpegurl')
       .header('cache-control', 'no-store')
@@ -3829,8 +3892,17 @@ app.get('/api/queue-stream/:token/seg/:name', {
   // Cut on demand: the playlist normally ensures ahead of the listener, but a
   // direct fetch (a retry, or a seek to a position nothing has produced yet)
   // must be served too — this is what makes the stream seekable.
-  await ensureSegment(session, seq);
-  const bytes = readSegment(session, seq);
+  try {
+    await ensureSegment(session, seq);
+  } catch (err) {
+    // A cut that threw is a missing segment, not a server fault: the media
+    // process retries a `retry-after`, and a 500 would read as a broken server.
+    req.log.warn({ err: err.message, token: req.params.token, seq }, 'queue-stream segment failed');
+    reply.header('retry-after', '1');
+    return reply.code(503).type('application/json')
+      .send({ error: 'Segment pending.', code: 'PENDING' });
+  }
+  const bytes = await readSegment(session, seq);
   if (!bytes) return reply.code(404).send({ error: 'Segment could not be produced.', code: 'PENDING' });
   noteSegmentFetch(session, seq);
   // `no-store`, not `immutable`: a segment is immutable in content, but a
@@ -5455,6 +5527,67 @@ app.get('/api/public/rooms/:code/events', {
   openStream(code, guest, raw, { members: [] });
 }));
 
+// A guest may add songs. The transport stays with the people in the room: this
+// route accepts exactly one command type and the engine refuses everything else
+// with 403 GUEST_LISTENER before it reads any state. That is the whole point of
+// the separate path — "anyone with a link can suggest a song" must not become
+// "anyone with a link can skip the host's song".
+app.post('/api/public/rooms/:code/command', {
+  // The global allowList exempts non-/api/ requests, but this one is under
+  // /api/, so clearing it here is what makes the limit apply to every caller
+  // rather than only to anonymous ones.
+  config: { rateLimit: { max: 30, timeWindow: '1 minute', allowList: null } },
+}, publicRoute(async (req) => {
+  const code = req.params.code;
+  const guest = guestFor(req, code); // 403 NO_GUEST
+  return applyGuestCommand(code, guest, req.body ?? {});
+}));
+
+// Songs only, for this room's guests. This is deliberately not a general search
+// proxy: no artists, no albums, no playlists, no arbitrary limit, and it needs
+// this room's guest cookie — so the thing a link-holder can do is "find a song
+// to add to the room I am already in", not "search YouTube for free".
+//
+// The budget key is per guest IP rather than a shared constant: searchGroup
+// charges distinct cache-miss queries against a per-caller window, and a
+// constant key would let one visitor spend everyone's allowance (or, worse, be
+// charged for a member's searches). Answers still come from the same
+// non-personal cache and in-flight coalescing as /api/search, so a guest
+// searching what a member just searched costs nothing upstream.
+app.get('/api/public/rooms/:code/search', {
+  config: { rateLimit: { max: 30, timeWindow: '1 minute', allowList: null } },
+}, publicRoute(async (req, reply) => {
+  const code = req.params.code;
+  guestFor(req, code); // 403 NO_GUEST
+  // Same gate as /time: a private or ended room answers before any upstream call.
+  publicSnapshot(code); // 403 PRIVATE / 410 ENDED / 404 NO_ROOM
+  const q = String(req.query?.q ?? '').trim().slice(0, 100);
+  if (!q) {
+    return reply.code(400).send({ error: 'Say what to search for.', code: 'BAD_INPUT' });
+  }
+  try {
+    const { items, cached } = await searchGroup('song', q, `guest:${req.ip}`, () => searchTracks(q, SEARCH_LIMITS.song));
+    // The catalogue write is owned by whichever caller actually loaded the
+    // answer; a cached or coalesced follower must not repeat the transaction.
+    if (!cached && items.length) transaction(() => { for (const t of items) upsertTrack(t); });
+    const tracks = items.map(({ videoId, title, channel, thumb, durationS }) => ({
+      videoId, title, channel, thumb, durationS,
+    }));
+    return { tracks, cached };
+  } catch (err) {
+    if (err instanceof SearchQueryLimitError) {
+      reply.header('retry-after', String(Math.max(1, Math.ceil(err.retryAfterMs / 1000))));
+      return reply.code(429).send({
+        error: 'Too many different searches. Listen for a minute or repeat a recent search.',
+        code: 'SEARCH_RATE_LIMITED',
+      });
+    }
+    req.log.warn({ err: err?.message ?? String(err) }, 'guest room search failed');
+    // A classified JSON body the client can show; never the upstream message.
+    return sendUpstreamFailure(reply, classifyUpstreamFailure(err, 'song search'));
+  }
+}));
+
 // ── listen-together landing page ────────────────────────────────────────
 // `/l/<code>` is a real path for the same reason `/t/<id>` is: a chat crawler
 // never sees a `#fragment`. It is server-rendered and public because a crawler
@@ -5692,8 +5825,8 @@ function listenHtml({ base, code, preview }) {
   const listeners = Math.max(1, preview?.listeners ?? ((preview?.members ?? 0) + (preview?.guests ?? 0)));
   const controlLabel = preview?.control === 'host' ? 'Host only' : 'Everyone';
   const roomNote = preview?.control === 'host'
-    ? 'Anyone with the link can listen. The host controls playback.'
-    : 'Anyone with the link can listen. Signed-in members can change the music.';
+    ? 'Anyone with the link can listen and add songs. Only the host can play, pause or skip — playback stays with them.'
+    : 'Anyone with the link can listen and add songs. Signed-in members can also play, pause and skip.';
   const nowIndex = currentTrack ? `Track ${index + 1} of ${queue.length}` : 'Waiting for music';
   const startLabel = currentTrack ? 'Listen live' : 'Waiting for music';
   const startDisabled = currentTrack ? '' : ' disabled';
@@ -5830,6 +5963,30 @@ h1{margin:10px 0 0;font-size:clamp(24px,3.2vw,38px);line-height:1.08;letter-spac
 .panel-head h2{margin:0;font-size:15px;font-weight:750;letter-spacing:-.01em}
 .panel-sub{margin:4px 0 0;font-size:11.5px;color:var(--soft)}
 .queue-count{display:grid;place-items:center;min-width:28px;height:28px;padding:0 8px;border-radius:999px;background:var(--accent-soft);color:var(--accent-2);font-size:11.5px;font-weight:800;font-variant-numeric:tabular-nums}
+/* Adding a song: the one thing a guest can do to change the music, so it sits
+   with the queue rather than behind a menu. Every state is written in words —
+   a bare spinner tells a first-time visitor nothing about what is happening. */
+.add-panel{flex:none;padding:0 18px 12px}
+.add-song{display:flex;align-items:center;gap:8px}
+.add-song input{flex:1;min-width:0;min-height:44px;padding:0 14px;border:1px solid var(--line-2);border-radius:12px;background:rgba(255,255,255,.04);color:var(--white);font-size:14px}
+.add-song input::placeholder{color:var(--soft)}
+.add-song-btn{flex:none;min-height:44px;padding:0 16px;border-radius:12px;background:var(--accent);color:var(--accent-ink);font-size:13px;font-weight:750;transition:background var(--dur-1) var(--ease-out)}
+.add-song-btn:hover{background:var(--accent-2)}
+.add-song-btn:disabled{opacity:.6;cursor:progress}
+.add-song-hint{margin:8px 0 0;font-size:11.5px;line-height:1.5;color:var(--soft)}
+.add-song-error{margin:8px 0 0;font-size:12px;line-height:1.5;color:var(--bad)}
+.add-song-results{list-style:none;margin:8px 0 0;padding:0;display:flex;flex-direction:column;gap:4px;max-height:min(40vh,320px);overflow-y:auto;overscroll-behavior:contain;scrollbar-width:thin}
+.add-song-results[aria-busy="true"]{opacity:.55}
+.add-row{display:grid;grid-template-columns:46px minmax(0,1fr) auto;align-items:center;gap:10px;min-height:60px;padding:7px 8px;border:1px solid var(--line);border-radius:12px;background:rgba(255,255,255,.025)}
+.add-row .q-art{width:46px;height:46px}
+.add-copy{min-width:0;display:flex;flex-direction:column;gap:3px}
+.add-copy strong{font-size:12.5px;font-weight:650;line-height:1.25;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.add-copy span{font-size:11px;color:var(--soft);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.add-btn{flex:none;min-width:78px;min-height:44px;padding:0 14px;border:1px solid var(--accent-line);border-radius:12px;background:var(--accent-soft);color:var(--accent-2);font-size:12px;font-weight:750;transition:background var(--dur-1) var(--ease-out),color var(--dur-1) var(--ease-out),border-color var(--dur-1) var(--ease-out)}
+.add-btn:hover:not(:disabled){background:var(--accent);color:var(--accent-ink)}
+.add-btn:disabled{border-color:var(--line-2);background:rgba(255,255,255,.04);color:var(--soft);cursor:default}
+@media (max-width:640px){.add-panel{padding:0 12px 12px}.add-song input{font-size:16px}.add-song-btn{padding:0 13px}}
+@media (prefers-reduced-motion:reduce){.add-song-btn,.add-btn{transition:none}}
 .queue-scroll{flex:1;min-height:0;overflow-y:auto;padding:0 8px 8px;overscroll-behavior:contain;scrollbar-width:thin;mask-image:linear-gradient(#000 calc(100% - 22px),transparent);-webkit-mask-image:linear-gradient(#000 calc(100% - 22px),transparent)}
 .queue-list{list-style:none;margin:0;padding:0;display:flex;flex-direction:column;gap:2px}
 .q-row{display:grid;grid-template-columns:26px 46px minmax(0,1fr) auto;align-items:center;gap:10px;min-height:60px;padding:7px 8px;border-radius:12px;transition:background var(--dur-1) var(--ease-out)}
@@ -5975,7 +6132,7 @@ body[data-view="venue"] .mini{display:none}
    drawer opens under it instead of pushing the button onto the room's cards. */
 .v-transport{order:3}
 .v-deck-queue{order:2}
-.v-deck-btn{order:1}
+.v-deck-row{order:1;display:flex;flex-wrap:wrap;gap:8px}
 .v-deck-btn{min-height:28px;padding:0 11px;border:1px solid var(--line-2);border-radius:999px;background:rgba(10,11,14,.7);backdrop-filter:blur(10px);font-size:10.5px;font-weight:750;color:var(--text-2)}
 .v-deck-btn:hover{background:rgba(255,255,255,.1);color:var(--white)}
 .v-deck-queue{width:100%;max-height:min(30vh,260px);overflow-y:auto;border:1px solid var(--line-2);border-radius:14px;background:rgba(10,11,14,.8);backdrop-filter:blur(14px);padding:6px;scrollbar-width:thin}
@@ -5988,6 +6145,7 @@ body[data-view="venue"] .mini{display:none}
 .v-deck-copy strong{display:block;font-size:10.5px;font-weight:650;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .v-deck-copy span{display:block;font-size:9.5px;color:var(--soft);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .v-deck-dur{font-size:9.5px;color:var(--soft);font-variant-numeric:tabular-nums}
+.v-deck-head{margin:2px 4px 6px;font-size:9.5px;font-weight:800;letter-spacing:.08em;text-transform:uppercase;color:var(--soft)}
 .v-deck-empty{margin:0;padding:9px;font-size:10.5px;color:var(--soft);text-align:center}
 .v-transport{width:100%;padding:8px 11px 9px;border:1px solid var(--line-2);border-radius:14px;background:rgba(10,11,14,.78);backdrop-filter:blur(14px);box-shadow:0 16px 40px rgba(0,0,0,.5)}
 .v-progress{height:4px;border-radius:999px;background:rgba(255,255,255,.16);overflow:hidden}
@@ -6039,6 +6197,11 @@ body[data-view="venue"] .mini{display:none}
   .v-hue{width:56px}
   .v-deck{order:4;margin:8px 10px 10px;align-items:stretch}
   .v-deck-btn{align-self:flex-start}
+  /* On a phone every venue control is a real touch target, not a desktop chip:
+     the scene scales down but fingers do not. */
+  .v-chip,.v-auto,.v-deck-btn,.v-link,.v-exit{min-height:44px}
+  .v-icon-btn{width:44px;height:44px}
+  .v-hue{height:44px}
   .v-deck-queue{max-height:min(34vh,240px)}
   .v-transport{width:100%}
   /* The scene is one 1600-unit drawing scaled to ~390px, so text inside it is
@@ -6120,7 +6283,7 @@ body[data-view="venue"] .mini{display:none}
       <div class="stage">
         <img id="listen-art" src="${htmlEsc(art)}" alt="" decoding="async">
         <div class="stage-shade" aria-hidden="true"></div>
-        <div class="stage-tags"><span class="stage-live" id="listen-stage-state"><i aria-hidden="true"></i><span id="listen-stage-label">Live</span></span><span class="stage-guest">Guest</span></div>
+        <div class="stage-tags"><span class="stage-live" id="listen-stage-state"><i aria-hidden="true"></i><span id="listen-stage-label">Live</span></span><span class="stage-guest" title="You are listening without an account. You can add songs; the host controls playback.">Guest — no account</span></div>
         <div class="overlay" id="listen-overlay">
           <button class="listen-btn" id="listen-start" type="button"${startDisabled}><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M8 5.5v13l11-6.5z"/></svg>${startLabel}</button>
         </div>
@@ -6168,10 +6331,21 @@ body[data-view="venue"] .mini{display:none}
           <div><h2 id="listen-queue-heading">Queue</h2><p class="panel-sub" id="listen-queue-meta">${htmlEsc(queueMeta)}</p></div>
           <span class="queue-count" id="listen-queue-count" aria-label="${queue.length} tracks">${queue.length}</span>
         </header>
+        <div class="add-panel" id="listen-add-panel">
+          <form class="add-song" id="listen-add-form" role="search">
+            <label class="sr-only" for="listen-add-input">Search for a song to add</label>
+            <input id="listen-add-input" type="search" placeholder="Search for a song to add" autocomplete="off" enterkeyhint="search" maxlength="100">
+            <button type="submit" class="add-song-btn" id="listen-add-submit">Search</button>
+          </form>
+          <p class="add-song-hint" id="listen-add-hint">Type a song or artist, then pick one to add it for everyone.</p>
+          <p class="add-song-error" id="listen-add-error" role="alert" hidden></p>
+          <ul class="add-song-results" id="listen-add-results"></ul>
+          <p class="sr-only" id="listen-add-live" aria-live="polite"></p>
+        </div>
         <div class="queue-scroll" id="listen-queue-scroll">
           <ol class="queue-list" id="listen-queue">${currentRow}${upcomingRows}</ol>
-          <p class="queue-empty" id="listen-queue-empty"${currentTrack ? ' hidden' : ''}>The queue is empty. ${htmlEsc(host)} can add a track from sonora.</p>
-          <p class="queue-end" id="listen-queue-end"${currentTrack && !upcoming.length ? '' : ' hidden'}>That’s the last track in the queue. ${htmlEsc(host)} can add more from sonora.</p>
+          <p class="queue-empty" id="listen-queue-empty"${currentTrack ? ' hidden' : ''}>The queue is empty, so nothing is playing. Search above to add the first song — ${htmlEsc(host)} can add more from sonora too.</p>
+          <p class="queue-end" id="listen-queue-end"${currentTrack && !upcoming.length ? '' : ' hidden'}>This is the last track in the queue: nothing plays after it. Add a song above to keep the room going.</p>
           <details class="played" id="listen-played"${playedRows ? '' : ' hidden'}>
             <summary><span>Played earlier</span><span class="played-count" id="listen-played-count">${played.length}</span></summary>
             <ol class="queue-list queue-list-played" id="listen-played-list">${playedRows}</ol>
@@ -6184,11 +6358,11 @@ body[data-view="venue"] .mini{display:none}
         <dl class="room-stats">
           <div><dt>Host</dt><dd id="listen-room-host">${htmlEsc(host)}</dd></div>
           <div><dt>Listening</dt><dd><b id="listen-room-listeners">${listeners}</b></dd></div>
-          <div><dt>Control</dt><dd id="listen-room-control">${htmlEsc(controlLabel)}</dd></div>
+          <div><dt>Who can skip</dt><dd id="listen-room-control">${htmlEsc(controlLabel)}</dd></div>
           <div><dt>Opened</dt><dd id="listen-room-started">${htmlEsc(listenAgo(preview?.createdAt))}</dd></div>
         </dl>
         <p class="room-note" id="listen-room-note">${htmlEsc(roomNote)}</p>
-        <div class="guest-note"><svg viewBox="0 0 24 24" aria-hidden="true"><rect x="4" y="10" width="16" height="11" rx="2"/><path d="M8 10V7a4 4 0 0 1 8 0v3"/></svg><p><strong>Listening as a guest.</strong> Playback is the room’s. <a href="${htmlEsc(open)}">Sign in to sonora</a> to take part.</p></div>
+        <div class="guest-note"><svg viewBox="0 0 24 24" aria-hidden="true"><rect x="4" y="10" width="16" height="11" rx="2"/><path d="M8 10V7a4 4 0 0 1 8 0v3"/></svg><p><strong>Listening as a guest — you can add songs; playback is the host’s.</strong> You have no account here, so you cannot play, pause or skip. <a href="${htmlEsc(open)}">Sign in to sonora</a> if you want to control the room.</p></div>
         <a class="room-link" href="${htmlEsc(open)}">Open in sonora<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M7 17 17 7M9 7h8v8"/></svg></a>
       </section>
     </aside>
@@ -6196,7 +6370,7 @@ body[data-view="venue"] .mini{display:none}
 
   <div class="venue-host" id="listen-venue-host" hidden></div>
 
-  <footer class="foot"><span>No account needed — the link is the invitation. Playback stays in sync with everyone in the room.</span><a href="${htmlEsc(open)}">Sign in to control playback</a></footer>
+  <footer class="foot"><span>No account needed — the link is the invitation, and everyone hears the same song at the same moment.</span><a href="${htmlEsc(open)}">Sign in to control playback</a></footer>
 </div>
 
 <div class="mini" id="listen-mini" hidden>

@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import { freePort } from './helpers/cdp.js';
 import fs from 'node:fs';
+import { DatabaseSync } from 'node:sqlite';
 
 // Listen Together, over the same HTTP surface a browser uses.
 //
@@ -70,7 +71,7 @@ const TRACK = (videoId, title, durationS = 214) => ({
   videoId, title, channel: 'Room Test', durationS, thumb: null,
 });
 
-let admin; let ana; let ben; let carl;
+let admin; let ana; let ben; let carl; let eve;
 
 before(async () => {
   PORT = await freePort();
@@ -106,13 +107,14 @@ before(async () => {
   admin = await login('admin', 'hunter2hunter2');
   // Accounts other than the bootstrap one are created through the admin API,
   // exactly as an owner would.
-  for (const name of ['ana', 'ben', 'carl']) {
+  for (const name of ['ana', 'ben', 'carl', 'eve']) {
     const r = await req('/api/admin/users', { jar: admin, method: 'POST', body: { name, passphrase: `${name}-passphrase`, role: 'user' } });
     assert.ok(r.status < 300, `create ${name}: ${r.status} ${JSON.stringify(r.body)}`);
   }
   ana = await login('ana', 'ana-passphrase');
   ben = await login('ben', 'ben-passphrase');
   carl = await login('carl', 'carl-passphrase');
+  eve = await login('eve', 'eve-passphrase');
   // Remember two tracks so share links and room snapshots have metadata; the
   // engine never fabricates a title for an id it has not been told about.
   await req('/api/events', {
@@ -1498,4 +1500,290 @@ test('one account cannot open unbounded rooms', async () => {
   assert.equal(ended.status, 200);
   assert.equal((await create(dana)).status, 200, 'ending a room frees a slot');
   assert.equal((await create(dana)).status, 429);
+});
+
+// ── the guest command boundary ─────────────────────────────────────────
+// A guest may add a song and nothing else. The property under test is not
+// "queue-add works" but "nothing else does": `applyGuestCommand` closes the
+// vocabulary before it reads any state, so a link-holder cannot become a
+// second transport. Every refusal below is checked against the room's real
+// state afterwards, because a 403 that still moved the playhead would be a
+// worse bug than one that answers the wrong status.
+
+// A host of their own for the tests below: `ana` has already opened close to
+// the suite's own SONORA_ROOM_MAX_PER_HOST ceiling by this point, and the
+// guest-boundary tests need a dozen more rooms.
+const guestCommand = (jar, code, body) => req(`/api/public/rooms/${code}/command`, {
+  jar, method: 'POST', body,
+});
+
+const GUEST_ADD = TRACK('kJQP7kiw5Fk', 'Guest Pick', 180);
+
+/** A public room of eve's, with the guest cookie for it. */
+const guestRoom = async (options = {}) => {
+  const { body: room } = await create(eve, { visibility: 'public', ...options });
+  const joined = await guestJoin(room.code);
+  assert.equal(joined.status, 200, `guest join: ${joined.status}`);
+  return { room, jar: joined.jar };
+};
+
+test('a guest may add a song, and the room’s queue really grows', async () => {
+  const { room, jar } = await guestRoom();
+  const before = (await req(`/api/rooms/${room.code}/state`, { jar: eve })).body;
+
+  const added = await guestCommand(jar, room.code, { type: 'queue-add', track: GUEST_ADD });
+  assert.equal(added.status, 200, JSON.stringify(added.body));
+  assert.equal(added.body.guest, true, 'the answer is guest-shaped');
+  assert.deepEqual(added.body.members, [], 'and carries no roster');
+  assert.ok(!('updatedBy' in added.body), 'nor the name of whoever last moved the room');
+
+  const after = (await req(`/api/rooms/${room.code}/state`, { jar: eve })).body;
+  assert.equal(after.queue.length, before.queue.length + 1, 'the server queue grew by one');
+  assert.equal(after.queue.at(-1).videoId, GUEST_ADD.videoId, 'at the end, where a suggestion belongs');
+  assert.equal(after.rev, before.rev + 1, 'and the room moved on exactly one revision');
+});
+
+test('a guest is refused every transport command, and the room does not move', async () => {
+  const { body: room } = await create(eve, { visibility: 'public', positionMs: 5_000, playing: true });
+  const { jar } = await guestJoin(room.code);
+  const before = (await req(`/api/rooms/${room.code}/state`, { jar: eve })).body;
+
+  const attempts = [
+    { type: 'play' },
+    { type: 'pause' },
+    { type: 'seek', positionMs: 90_000 },
+    { type: 'next', rev: before.rev },
+    // The one that matters most: `auto` is the exemption that lets any *member*
+    // carry an ended room forward. A guest must not inherit it.
+    { type: 'next', rev: before.rev, auto: true },
+    { type: 'prev', rev: before.rev },
+    { type: 'select', index: 1, rev: before.rev },
+    { type: 'queue-set', queue: [GUEST_ADD], index: 0, positionMs: 0 },
+    { type: 'queue-remove', videoId: before.queue[0].videoId },
+    { type: 'queue-remove', index: 0, rev: before.rev },
+    // A type nobody implements, and an absent type, must not slip past the gate
+    // by being unknown rather than forbidden.
+    { type: 'teleport' },
+    {},
+  ];
+  for (const body of attempts) {
+    const refused = await guestCommand(jar, room.code, body);
+    assert.equal(refused.status, 403, `${JSON.stringify(body)} → ${refused.status} ${JSON.stringify(refused.body)}`);
+    assert.equal(refused.body.code, 'GUEST_LISTENER', JSON.stringify(body));
+  }
+
+  const after = (await req(`/api/rooms/${room.code}/state`, { jar: eve })).body;
+  assert.equal(after.rev, before.rev, 'not one refusal advanced the room');
+  assert.equal(after.queue.length, before.queue.length, 'nor changed the queue');
+  assert.equal(after.index, before.index, 'nor the current track');
+  assert.equal(after.playing, true, 'and the room is still playing');
+});
+
+test('a guest add never touches the playhead', async () => {
+  const { body: room } = await create(eve, { visibility: 'public', positionMs: 12_000, playing: true });
+  const { jar } = await guestJoin(room.code);
+  const before = (await req(`/api/rooms/${room.code}/state`, { jar: eve })).body;
+
+  const added = await guestCommand(jar, room.code, { type: 'queue-add', track: GUEST_ADD });
+  assert.equal(added.status, 200);
+
+  const after = (await req(`/api/rooms/${room.code}/state`, { jar: eve })).body;
+  assert.equal(after.index, before.index, 'the same track is still current');
+  assert.equal(after.playing, true, 'and the room is still playing');
+  assert.ok(after.positionMs >= before.positionMs && after.positionMs < before.positionMs + 3_000,
+    `the playhead advanced with the clock, not with the add (${before.positionMs} → ${after.positionMs})`);
+});
+
+test('a guest add is refused as a duplicate and at the cap', async () => {
+  const { body: room } = await create(eve, { visibility: 'public' });
+  const { jar } = await guestJoin(room.code);
+
+  const added = await guestCommand(jar, room.code, { type: 'queue-add', track: GUEST_ADD });
+  assert.equal(added.status, 200);
+  const before = (await req(`/api/rooms/${room.code}/state`, { jar: eve })).body;
+
+  const again = await guestCommand(jar, room.code, { type: 'queue-add', track: GUEST_ADD });
+  assert.equal(again.status, 409);
+  assert.equal(again.body.code, 'IN_QUEUE');
+  const afterDupe = (await req(`/api/rooms/${room.code}/state`, { jar: eve })).body;
+  assert.equal(afterDupe.rev, before.rev, 'a refused duplicate leaves the revision alone');
+  assert.equal(afterDupe.queue.length, before.queue.length);
+
+  // The cap is the same 60-track window /api/now stores.
+  const full = await create(eve, {
+    visibility: 'public',
+    queue: Array.from({ length: 60 }, (_, i) => TRACK(
+      `f${String(i).padStart(10, '0')}`, `Filler ${i}`, 100,
+    )),
+  });
+  const fullGuest = await guestJoin(full.body.code);
+  const capped = await guestCommand(fullGuest.jar, full.body.code, { type: 'queue-add', track: GUEST_ADD });
+  assert.equal(capped.status, 409);
+  assert.equal(capped.body.code, 'QUEUE_FULL');
+  const fullState = (await req(`/api/rooms/${full.body.code}/state`, { jar: eve })).body;
+  assert.equal(fullState.queue.length, 60, 'a full room stays full');
+});
+
+test('a guest add with a malformed track is 400 and changes nothing', async () => {
+  const { body: room } = await create(eve, { visibility: 'public' });
+  const { jar } = await guestJoin(room.code);
+  const before = (await req(`/api/rooms/${room.code}/state`, { jar: eve })).body;
+
+  for (const track of [{ videoId: 'short' }, {}, null, 'dQw4w9WgXcQ']) {
+    const bad = await guestCommand(jar, room.code, { type: 'queue-add', track });
+    assert.equal(bad.status, 400, `${JSON.stringify(track)} → ${bad.status}`);
+    assert.equal(bad.body.code, 'BAD_INPUT');
+  }
+  const after = (await req(`/api/rooms/${room.code}/state`, { jar: eve })).body;
+  assert.equal(after.rev, before.rev);
+  assert.equal(after.queue.length, before.queue.length);
+});
+
+test('the guest command route needs a guest cookie for this room', async () => {
+  const { body: room } = await create(eve, { visibility: 'public' });
+  const other = await create(eve, { visibility: 'public' });
+
+  const noCookie = await req(`/api/public/rooms/${room.code}/command`, {
+    method: 'POST', body: { type: 'queue-add', track: GUEST_ADD },
+  });
+  assert.equal(noCookie.status, 403);
+  assert.equal(noCookie.body.code, 'NO_GUEST');
+
+  // A token minted for one room must not add to another, even though it is a
+  // perfectly valid guest cookie.
+  const { jar } = await guestJoin(room.code);
+  const crossed = await guestCommand(jar, other.body.code, { type: 'queue-add', track: GUEST_ADD });
+  assert.equal(crossed.status, 403);
+  assert.equal(crossed.body.code, 'NO_GUEST');
+  const untouched = (await req(`/api/rooms/${other.body.code}/state`, { jar: eve })).body;
+  assert.ok(!untouched.queue.some((t) => t.videoId === GUEST_ADD.videoId), 'the other room was not written to');
+});
+
+test('a guest cannot add to a private room, or to one that has ended', async () => {
+  const priv = await create(eve, { visibility: 'private' });
+  // A guest cookie cannot even be minted for a private room; mint one for a
+  // public room and point it at the private one to reach the engine's own gate.
+  const publicRoom = await create(eve, { visibility: 'public' });
+  const { jar } = await guestJoin(publicRoom.body.code);
+
+  const privateAdd = await guestCommand(jar, priv.body.code, { type: 'queue-add', track: GUEST_ADD });
+  assert.equal(privateAdd.status, 403);
+  assert.equal(privateAdd.body.code, 'NO_GUEST', 'the cookie is room-scoped, so the route refuses first');
+
+  // The engine's own gate, reached directly: a public room flipped private.
+  const flipped = await req(`/api/rooms/${publicRoom.body.code}`, {
+    jar: eve, method: 'PATCH', body: { visibility: 'private' },
+  });
+  assert.equal(flipped.status, 200);
+  const afterFlip = await guestCommand(jar, publicRoom.body.code, { type: 'queue-add', track: GUEST_ADD });
+  assert.equal(afterFlip.status, 403);
+  assert.equal(afterFlip.body.code, 'PRIVATE');
+
+  // An ended room answers 410 rather than pretending it can still take songs.
+  const ended = await create(eve, { visibility: 'public' });
+  const endedGuest = await guestJoin(ended.body.code);
+  assert.equal((await req(`/api/rooms/${ended.body.code}`, { jar: eve, method: 'DELETE' })).status, 200);
+  const afterEnd = await guestCommand(endedGuest.jar, ended.body.code, { type: 'queue-add', track: GUEST_ADD });
+  assert.equal(afterEnd.status, 410);
+  assert.equal(afterEnd.body.code, 'ENDED');
+});
+
+test('a guest add reaches a member’s open stream, shaped for that member', async () => {
+  const { body: room } = await create(eve, { visibility: 'public' });
+  await req(`/api/rooms/${room.code}/join`, { jar: ben, method: 'POST' });
+  const { jar } = await guestJoin(room.code);
+
+  const ac = new AbortController();
+  const res = await fetch(`${BASE}/api/rooms/${room.code}/events`, {
+    headers: { cookie: ben.header() }, signal: ac.signal,
+  });
+  assert.equal(res.status, 200);
+  const reader = res.body.getReader();
+  const decoder = new TextDecoder();
+  const state = { buf: '' };
+  assert.ok(await readUntil(reader, decoder, state, 'event: snapshot'));
+  state.buf = '';
+
+  const added = await guestCommand(jar, room.code, { type: 'queue-add', track: GUEST_ADD });
+  assert.equal(added.status, 200);
+  assert.ok(await readUntil(reader, decoder, state, 'event: state'), 'the member is told');
+
+  const pushed = [...state.buf.matchAll(/event: state\ndata: (.+)\n/g)].map((m) => JSON.parse(m[1])).at(-1);
+  assert.ok(pushed.queue.some((t) => t.videoId === GUEST_ADD.videoId), 'with the new track in their queue');
+  assert.equal(pushed.joined, true, 'the frame is the member’s own');
+  assert.equal(pushed.guest, undefined, 'and not guest-shaped');
+  assert.ok(!('updatedBy' in pushed), 'a guest add names nobody: there is no account behind it');
+  ac.abort();
+});
+
+test('a guest-added track is streamable by that guest, and nothing else is', async () => {
+  const { body: room } = await create(eve, { visibility: 'public' });
+  const { jar } = await guestJoin(room.code);
+  const added = await guestCommand(jar, room.code, { type: 'queue-add', track: GUEST_ADD });
+  assert.equal(added.status, 200);
+
+  assert.equal(await streamStatus(jar, GUEST_ADD.videoId), 206, 'the song they added plays for them');
+  assert.equal(await streamStatus(jar, 'aBcDeFgHiJk'), 401, 'an id outside this room’s queue does not');
+  assert.equal(await streamStatus(null, GUEST_ADD.videoId), 401, 'and no cookie does not either');
+});
+
+// ── the guest search route ─────────────────────────────────────────────
+// The route exists so a guest can find a song to add to the room they are
+// already in. Its gates are the interesting part: no session, no room, no
+// private room, no query — and the answer is songs only, never a general
+// search proxy.
+
+test('the guest search route refuses a stranger, a private room and an empty query', async () => {
+  const { body: room } = await create(eve, { visibility: 'public' });
+  const priv = await create(eve, { visibility: 'private' });
+
+  const noCookie = await req(`/api/public/rooms/${room.code}/search?q=anything`);
+  assert.equal(noCookie.status, 403);
+  assert.equal(noCookie.body.code, 'NO_GUEST');
+
+  const { jar } = await guestJoin(room.code);
+  const other = await guestCommand(jar, room.code, { type: 'queue-add', track: GUEST_ADD });
+  assert.equal(other.status, 200, 'sanity: this jar is a live guest of this room');
+
+  const empty = await req(`/api/public/rooms/${room.code}/search?q=`, { jar });
+  assert.equal(empty.status, 400);
+  assert.equal(empty.body.code, 'BAD_INPUT');
+  const blank = await req(`/api/public/rooms/${room.code}/search?q=%20%20`, { jar });
+  assert.equal(blank.status, 400, 'whitespace is not a query');
+
+  const crossed = await req(`/api/public/rooms/${priv.code}/search?q=anything`, { jar });
+  assert.equal(crossed.status, 403);
+  assert.equal(crossed.body.code, 'NO_GUEST');
+});
+
+test('the guest search route answers songs only, in the guest track shape', async () => {
+  const { body: room } = await create(eve, { visibility: 'public' });
+  const { jar } = await guestJoin(room.code);
+  // The answer is pinned in the shared non-personal search cache — the same
+  // slot a member's /api/search fills — so this suite never reaches YouTube.
+  // The row is written straight into the server's own database file (importing
+  // src/db.js here would open a second, unrelated database in this process).
+  const tracks = [{
+    videoId: 'fAuT8_dboWo', title: 'Cached Song', channel: 'Cached Artist',
+    thumb: 'https://example.invalid/thumb.jpg', durationS: 211,
+  }];
+  const seed = new DatabaseSync(DB);
+  try {
+    seed.prepare(`INSERT INTO upstream_cache (key, value, expires_at) VALUES (?, ?, ?)
+      ON CONFLICT(key) DO UPDATE SET value = excluded.value, expires_at = excluded.expires_at`)
+      .run('search:song:20:guest search fixture', JSON.stringify(tracks), Date.now() + 60_000);
+  } finally {
+    seed.close();
+  }
+
+  const found = await req(`/api/public/rooms/${room.code}/search?q=guest%20search%20fixture`, { jar });
+  assert.equal(found.status, 200, JSON.stringify(found.body));
+  assert.equal(found.body.cached, true, 'a cached shelf is served without touching upstream');
+  assert.deepEqual(found.body.tracks, [tracks[0]], 'exactly the pinned shape: five fields, nothing more');
+  assert.deepEqual(Object.keys(found.body.tracks[0]).sort(),
+    ['channel', 'durationS', 'thumb', 'title', 'videoId']);
+  // Songs only: the route is not a general search proxy.
+  assert.equal(found.body.artists, undefined);
+  assert.equal(found.body.albums, undefined);
+  assert.equal(found.body.playlists, undefined);
 });

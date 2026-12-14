@@ -10,7 +10,10 @@
 //
 //   1. It is a view, never a second player. It does not touch the audio element,
 //      does not issue commands, and reads exactly the snapshot the player view
-//      already has. Switching views cannot change what anyone hears.
+//      already has. Switching views cannot change what anyone hears. That holds
+//      for the one control that *does* leave the room: "Add a song" only switches
+//      back to the player view and hands focus to the page's own search field —
+//      it adds nothing itself, because adding music is the player page's job.
 //   2. The crowd is the room's real count, and only the host is named. Guests
 //      have no identity by design (see docs/rooms.md), so anonymous listeners
 //      are anonymous figures — the count is honest, the faces are not invented.
@@ -441,31 +444,34 @@ export function mountVenue(root, { onExit, onMute, onVolume, onShare, onStart } 
           <button class="v-gate-btn" id="listen-venue-start" type="button">
             <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M8 5.5v13l11-6.5z"/></svg><span>Listen live</span>
           </button>
-          <p class="v-gate-note">This browser needs a tap before the room can play.</p>
+          <p class="v-gate-note">Your browser needs a tap before it will play sound. Nothing else in the room is affected.</p>
         </div>
       </div>
 
       <div class="v-now" id="listen-venue-now">
-        <span class="v-now-eyebrow">Now playing</span>
+        <span class="v-now-eyebrow">Now playing in this room</span>
         <strong class="v-now-title">Waiting for music</strong>
         <span class="v-now-sub">The host is picking something</span>
-        <div class="v-now-meta"><span class="v-now-people">1 in the room</span><span class="v-now-sync" data-sync="idle">Ready</span></div>
+        <div class="v-now-meta"><span class="v-now-people">1 person listening</span><span class="v-now-sync" data-sync="idle" title="Press Listen live to start hearing the room">Ready</span></div>
       </div>
 
       <div class="v-tools">
         <div class="v-themes" role="group" aria-label="Room style">
-          ${THEMES.map((t) => `<button class="v-chip" type="button" data-theme-id="${t.id}" aria-pressed="${t.id === theme}">${t.label}</button>`).join('')}
+          ${THEMES.map((t) => `<button class="v-chip" type="button" data-theme-id="${t.id}" aria-pressed="${t.id === theme}" title="${t.id === theme ? 'The room style you are using' : `Change the room style to ${t.label}`}">${t.label}</button>`).join('')}
         </div>
         <div class="v-light">
-          <label class="v-light-label" for="listen-venue-hue">Light</label>
-          <input id="listen-venue-hue" class="v-hue" type="range" min="0" max="360" step="1" value="${hue ?? autoHue}">
-          <button class="v-auto" type="button" aria-pressed="${hue == null}">Auto</button>
+          <label class="v-light-label" for="listen-venue-hue">Room light</label>
+          <input id="listen-venue-hue" class="v-hue" type="range" min="0" max="360" step="1" value="${hue ?? autoHue}" aria-label="Room light colour" title="Pick the colour the room is lit with">
+          <button class="v-auto" type="button" aria-pressed="${hue == null}" title="Light the room with the colour of the record that is playing">Auto</button>
         </div>
-        <button class="v-exit" type="button">Player view</button>
+        <button class="v-exit" type="button" title="Leave the room view and go back to the player and its controls">Back to player view</button>
       </div>
 
       <div class="v-deck">
-        <button class="v-deck-btn" id="listen-venue-queue-toggle" type="button" aria-expanded="false">Queue</button>
+        <div class="v-deck-row">
+          <button class="v-deck-btn" id="listen-venue-queue-toggle" type="button" aria-expanded="false" title="See what this room will play after the current song">Queue</button>
+          <button class="v-deck-btn" id="listen-venue-add" type="button" title="Go back to the player view and search for a song to add to this room">Add a song</button>
+        </div>
         <div class="v-deck-queue" id="listen-venue-queue" hidden></div>
         <div class="v-transport" id="listen-venue-transport">
           <div class="v-progress"><i></i></div>
@@ -475,9 +481,9 @@ export function mountVenue(root, { onExit, onMute, onVolume, onShare, onStart } 
               <button class="v-icon-btn" id="listen-venue-mute" type="button" aria-label="Mute" aria-pressed="false">
                 <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 9v6h4l5 4V5L8 9H4z"/><path class="v-vol-wave" d="M16.5 8.5a5 5 0 0 1 0 7"/></svg>
               </button>
-              <input id="listen-venue-volume" class="v-hue" type="range" min="0" max="100" step="1" value="5" aria-label="Volume" style="--fill:5%">
+              <input id="listen-venue-volume" class="v-hue" type="range" min="0" max="100" step="1" value="5" aria-label="Volume on this device" title="Volume on this device only — nobody else hears it change" style="--fill:5%">
             </div>
-            <button class="v-link" type="button" data-copy-share>Share room</button>
+            <button class="v-link" type="button" data-copy-share title="Copy the room link so someone else can listen">Share room</button>
           </div>
         </div>
       </div>
@@ -502,6 +508,14 @@ export function mountVenue(root, { onExit, onMute, onVolume, onShare, onStart } 
     const s = Math.max(0, Math.floor(Number(seconds) || 0));
     return `${Math.floor(s / 60)}:${String(s % 60).padStart(2, '0')}`;
   };
+
+  /**
+   * The crowd count, in words a first-time visitor can read without knowing that
+   * "in the room" means "listening right now". "1 person listening" also says
+   * out loud that the room is empty of everybody but you, which a bare "1" on a
+   * chip next to a picture of a crowd does not.
+   */
+  const peopleLine = (n) => `${n} ${n === 1 ? 'person' : 'people'} listening`;
 
   function applyLight() {
     venue.dataset.light = hue == null ? 'auto' : 'manual';
@@ -713,11 +727,11 @@ export function mountVenue(root, { onExit, onMute, onVolume, onShare, onStart } 
     const queue = Array.isArray(snapshot.queue) ? snapshot.queue : [];
     const index = Number.isInteger(snapshot.index) ? snapshot.index : 0;
     const upcoming = queue.slice(index + 1, index + 9);
-    if (!upcoming.length) {
-      queueEl.innerHTML = `<p class="v-deck-empty">${queue.length ? 'That’s the last track.' : 'Nothing queued yet.'}</p>`;
+    if (upcoming.length === 0) {
+      queueEl.innerHTML = `<p class="v-deck-empty">${queue.length ? 'That’s the last track. Nothing plays after it.' : 'Nothing queued yet. Add a song and it will show up here.'}</p>`;
       return;
     }
-    queueEl.innerHTML = `<ol class="v-deck-list">${upcoming.map((t, i) => `<li>
+    queueEl.innerHTML = `<p class="v-deck-head">Up next in this room — you cannot change it here</p><ol class="v-deck-list">${upcoming.map((t, i) => `<li>
         <span class="v-deck-num">${index + 2 + i}</span>
         <span class="v-deck-art" style="background-image:url('${esc(`/t/${encodeURIComponent(t.videoId)}/art.jpg`)}')"></span>
         <span class="v-deck-copy"><strong>${esc(t.title ?? t.videoId)}</strong><span>${esc(t.channel ?? '')}</span></span>
@@ -742,10 +756,19 @@ export function mountVenue(root, { onExit, onMute, onVolume, onShare, onStart } 
       : track
         ? (track.channel ?? '')
         : 'Waiting for the host to pick something';
-    $('.v-now-people').textContent = `${listeners} in the room`;
+    $('.v-now-people').textContent = peopleLine(listeners);
     const syncEl = $('.v-now-sync');
+    // The chip's own words ("Live", "Paused", "—") are pinned by
+    // test/listen-venue.test.js and are the same vocabulary the player view uses,
+    // so they do not change here. What a first-time visitor cannot decode from
+    // them is *whose* state it is, so that is spelled out on the chip itself.
     syncEl.textContent = next.ended ? '—' : (next.playing ? 'Live' : 'Paused');
     syncEl.dataset.sync = next.ended ? 'idle' : (next.playing ? 'good' : 'warn');
+    syncEl.title = next.ended
+      ? 'The room has ended, so there is no playhead to follow.'
+      : next.playing
+        ? 'This device is playing the same moment as everyone else in the room.'
+        : 'The host has paused the room. This device is paused with it.';
 
     if (track) {
       const url = `/t/${encodeURIComponent(track.videoId)}/art.jpg`;
@@ -830,7 +853,7 @@ export function mountVenue(root, { onExit, onMute, onVolume, onShare, onStart } 
     if (!snapshot || !Number.isFinite(n)) return;
     snapshot = { ...snapshot, listeners: n };
     renderCrowd();
-    $('.v-now-people').textContent = `${n} in the room`;
+    $('.v-now-people').textContent = peopleLine(n);
     if (!snapshot.ended && snapshot.track) {
       $('.v-now-sub').textContent = snapshot.track.channel ?? '';
     }
@@ -861,8 +884,8 @@ export function mountVenue(root, { onExit, onMute, onVolume, onShare, onStart } 
     gate.querySelector('.v-gate-note').textContent = ended
       ? (terminal === 'Invite only' ? 'This room is invite only now.' : 'This room has ended.')
       : ready
-        ? 'This browser needs a tap before the room can play.'
-        : 'Waiting for the host to pick something.';
+        ? 'Your browser needs a tap before it will play sound. Nothing else in the room is affected.'
+        : 'The host has not picked a song yet, so there is nothing to play.';
   }
 
   function paintVolume({ muted, volume }) {
@@ -922,7 +945,40 @@ export function mountVenue(root, { onExit, onMute, onVolume, onShare, onStart } 
     applyLight();
     save();
   });
+  // ── leaving the room to add music ────────────────────────────────────
+  // A guest in the venue has no way to add a song: the search field lives in the
+  // player view, which the venue hides. This is a *hand-off*, not an action: the
+  // page's own view switch goes back to the player and the page's own add-song
+  // field takes focus. The venue still issues no command and fetches nothing —
+  // whatever the room allows is decided by the player page and the server.
+  //
+  // `#listen-view-player` and `#listen-add-input` are part of the page contract
+  // (src/server.js), not of this module. Either can be missing — an older page,
+  // or the add-song panel not being there yet — so both steps are optional and
+  // a missing one degrades to "the player view is showing" rather than a throw.
+  function addSong() {
+    const toPlayer = document.getElementById('listen-view-player');
+    // The page's own switch is the way back; `onExit` is the same door from the
+    // venue's side, used only when the page has no switch to press.
+    if (toPlayer) toPlayer.click();
+    else onExit?.();
+    // The switch can be async (the venue module is a lazy chunk), and the field
+    // may only exist in the player view, so look for it again on the next frame
+    // before giving up quietly.
+    const focusField = () => {
+      const input = document.getElementById('listen-add-input');
+      if (!input) return false;
+      try { input.focus({ preventScroll: false }); } catch { /* not focusable yet */ }
+      return true;
+    };
+    if (focusField()) return;
+    // No field on the page at all (the add-song panel is not there): the player
+    // view is still showing, which is the honest outcome — nothing to announce.
+    requestAnimationFrame(() => { if (!focusField()) setTimeout(focusField, 250); });
+  }
+
   $('.v-exit').addEventListener('click', () => onExit?.());
+  $('#listen-venue-add')?.addEventListener('click', addSong);
   $('#listen-venue-start')?.addEventListener('click', () => onStart?.());
   $('#listen-venue-mute')?.addEventListener('click', () => onMute?.());
   $('#listen-venue-volume')?.addEventListener('input', (e) => onVolume?.(Number(e.target.value) / 100));

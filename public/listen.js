@@ -352,6 +352,12 @@ const paintStatus = (status, error) => {
     live: 'Live', polling: 'Live', connecting: 'Connecting', error: 'Reconnecting', ended: 'Ended', idle: 'Ready',
   }[status] ?? 'Live');
   if (status === 'ended' || status === 'private') {
+    // The room is over, so the one thing a guest could do here is over too: stop
+    // offering a form that cannot work and say why, rather than letting a tap
+    // come back with an error the page already knows the answer to.
+    closeAddPanel(status === 'ended'
+      ? 'This room has ended, so no more songs can be added.'
+      : 'This room is no longer open to guests, so no more songs can be added.');
     // A terminal room has no playhead any more, and the correction loop that
     // would otherwise be the only thing that ever touches this element has
     // already been stopped. Without this the last track plays on — for the
@@ -675,6 +681,287 @@ function scheduleStreamRetry(videoId) {
   return true;
 }
 
+// ── adding a song ──────────────────────────────────────────────────────
+
+/**
+ * The one thing a guest can do to change the room.
+ *
+ * It lives with the queue because that is where a person goes when they want
+ * different music, and it never hides behind a menu. Every state is written in
+ * words: "Searching…", "No songs found for “x”", "Already in the queue" — a
+ * bare spinner tells a first-time visitor nothing about what is happening.
+ *
+ * The room's snapshot is the only source for "is this already in the queue",
+ * and the queue-add response goes back through the same state path (a
+ * `syncNow()` re-read) rather than being hand-patched into the DOM, so the
+ * live updates stay the single writer of the queue panel.
+ */
+const addForm = $('listen-add-form');
+const addInput = $('listen-add-input');
+const addSubmit = $('listen-add-submit');
+const addHint = $('listen-add-hint');
+const addError = $('listen-add-error');
+const addResults = $('listen-add-results');
+const addLive = $('listen-add-live');
+const addPanel = $('listen-add-panel');
+
+const ADD_DEBOUNCE_MS = 350;
+let addDebounce = null;
+let addToken = 0;
+/** The last result set, kept so a queue change can re-mark "In queue" rows. */
+let addTracks = [];
+/** Ids this page added, whose results are still on screen. */
+const addedIds = new Set();
+/** Ids whose add is in flight, so a repaint mid-flight does not offer Add again. */
+const addingIds = new Set();
+let addClosed = false;
+
+/**
+ * The button currently on screen for one result id.
+ *
+ * Not the element the click handed us: the room's live updates repaint the
+ * whole result list (`paintAddResults`) whenever its queue moves, so a snapshot
+ * that lands while an add is in flight replaces the very button being written
+ * to. Writing to the captured element then changes nothing a guest can see —
+ * the success state was set on a detached node and the row kept whatever the
+ * repaint last said.
+ */
+function addButtonFor(videoId) {
+  if (!addResults) return null;
+  for (const btn of addResults.querySelectorAll('[data-add-video-id]')) {
+    if (btn.dataset.addVideoId === String(videoId)) return btn;
+  }
+  return null;
+}
+
+const IDLE_HINT = 'Type a song or artist, then pick one to add it for everyone.';
+
+const setAddHint = (text) => { if (addHint) addHint.textContent = text; };
+const setAddError = (text) => {
+  if (!addError) return;
+  addError.textContent = text ?? '';
+  addError.hidden = !text;
+};
+const announce = (text) => { if (addLive) addLive.textContent = text; };
+
+/** The queue the page already has — never a second fetch. */
+const queuedIds = () => {
+  const queue = Array.isArray(sync.room?.queue) ? sync.room.queue : [];
+  return new Set(queue.map((t) => t?.videoId).filter(Boolean));
+};
+
+function addRowHtml(track, queued) {
+  const id = String(track.videoId ?? '');
+  const title = String(track.title ?? id);
+  const sub = [track.channel, track.durationS > 0 ? fmt(track.durationS) : '']
+    .filter(Boolean).join(' · ');
+  const art = track.thumb ? esc(track.thumb) : esc(artUrl(id));
+  // An add in flight wins over both other states: a repaint caused by the room's
+  // own snapshot must not turn the row the guest just pressed back into "Add".
+  const adding = addingIds.has(id);
+  const done = adding || addedIds.has(id) || queued;
+  const label = adding ? 'Adding…' : (addedIds.has(id) ? 'Added' : (queued ? 'In queue' : 'Add'));
+  return `<li class="add-row" data-video-id="${esc(id)}">
+    <span class="q-art" style="background-image:url(&quot;${art}&quot;)" aria-hidden="true"></span>
+    <span class="add-copy"><strong>${esc(title)}</strong><span>${esc(sub)}</span></span>
+    <button type="button" class="add-btn" data-add-video-id="${esc(id)}"${done ? ' disabled' : ''} aria-label="${done ? esc(`${title} is in the queue`) : esc(`Add ${title} to the queue`)}">${label}</button>
+  </li>`;
+}
+
+function paintAddResults() {
+  if (!addResults) return;
+  const queued = queuedIds();
+  addResults.innerHTML = addTracks.map((t) => addRowHtml(t, queued.has(t.videoId))).join('');
+}
+
+/**
+ * Keep the result list honest when the room's queue moves.
+ *
+ * Repainting only re-marks the buttons (a track someone else added becomes
+ * "In queue"); it never clears a search the guest is reading. Ids this page
+ * added are dropped from the local set once the room's own snapshot contains
+ * them, so the button's wording comes from one source again.
+ */
+function refreshAddResults() {
+  if (!addTracks.length) return;
+  const queued = queuedIds();
+  for (const id of [...addedIds]) if (queued.has(id)) addedIds.delete(id);
+  paintAddResults();
+}
+
+/** The room is over: say so here too, and stop offering a form that cannot work. */
+function closeAddPanel(reason) {
+  addClosed = true;
+  clearTimeout(addDebounce);
+  addToken += 1;
+  if (addResults) { addResults.innerHTML = ''; addResults.removeAttribute('aria-busy'); }
+  addTracks = [];
+  if (addForm) addForm.hidden = true;
+  setAddError(null);
+  setAddHint(reason);
+}
+
+async function runSearch(query) {
+  if (!addForm || addClosed) return;
+  const q = String(query ?? '').trim();
+  if (!q) {
+    addToken += 1;
+    addTracks = [];
+    if (addResults) { addResults.innerHTML = ''; addResults.removeAttribute('aria-busy'); }
+    setAddError(null);
+    setAddHint(IDLE_HINT);
+    return;
+  }
+  const token = (addToken += 1);
+  if (addSubmit) addSubmit.disabled = true;
+  if (addResults) addResults.setAttribute('aria-busy', 'true');
+  setAddError(null);
+  setAddHint('Searching…');
+  try {
+    const body = await api(`/api/public/rooms/${encodeURIComponent(code)}/search?q=${encodeURIComponent(q)}`);
+    if (token !== addToken) return;
+    const tracks = Array.isArray(body?.tracks) ? body.tracks : [];
+    addTracks = tracks.filter((t) => t?.videoId);
+    if (!addTracks.length) {
+      if (addResults) addResults.innerHTML = '';
+      setAddHint(`No songs found for “${q}”. Try a different spelling.`);
+      return;
+    }
+    setAddHint(`${addTracks.length} ${addTracks.length === 1 ? 'song' : 'songs'} found for “${q}”. Pick one to add it for everyone.`);
+    paintAddResults();
+    // If one of these was added while the results were in flight, its button was
+    // repainted back to "Add" — put the done state back.
+    const queued = queuedIds();
+    for (const btn of addResults?.querySelectorAll('[data-add-video-id]') ?? []) {
+      if (addedIds.has(btn.dataset.addVideoId) || queued.has(btn.dataset.addVideoId)) {
+        btn.disabled = true;
+        btn.textContent = addedIds.has(btn.dataset.addVideoId) ? 'Added' : 'In queue';
+      }
+    }
+  } catch (err) {
+    if (token !== addToken) return;
+    addTracks = [];
+    if (addResults) addResults.innerHTML = '';
+    const status = err?.status ?? 0;
+    const errCode = err?.body?.code;
+    if (status === 410 || errCode === 'ENDED') {
+      closeAddPanel('This room has ended, so no more songs can be added.');
+    } else if (status === 403 && (errCode === 'PRIVATE' || errCode === 'NO_GUEST')) {
+      closeAddPanel('This room is no longer open to guests, so no more songs can be added.');
+    } else if (status === 429) {
+      setAddHint('Too many searches — wait a moment and try again.');
+    } else {
+      setAddHint('Could not search right now. Try again.');
+    }
+  } finally {
+    if (token === addToken) {
+      if (addSubmit) addSubmit.disabled = false;
+      if (addResults) addResults.removeAttribute('aria-busy');
+    }
+  }
+}
+
+async function addTrack(track, button) {
+  if (!track?.videoId || button?.disabled) return;
+  const id = String(track.videoId);
+  const title = String(track.title ?? track.videoId);
+  // Everything below writes to the button that is on screen *now*, which is not
+  // always the one the click handed us (see addButtonFor).
+  if (button) { button.disabled = true; button.textContent = 'Adding…'; }
+  addingIds.add(id);
+  setAddError(null);
+  try {
+    await api(`/api/public/rooms/${encodeURIComponent(code)}/command`, {
+      method: 'POST',
+      body: {
+        type: 'queue-add',
+        track: {
+          videoId: track.videoId,
+          title: track.title ?? track.videoId,
+          channel: track.channel ?? '',
+          thumb: track.thumb ?? '',
+          durationS: Number(track.durationS) || 0,
+        },
+      },
+    });
+    addingIds.delete(id);
+    addedIds.add(id);
+    const live = addButtonFor(id);
+    if (live) {
+      live.disabled = true;
+      live.textContent = 'Added';
+      live.setAttribute('aria-label', `${title} is in the queue`);
+    }
+    announce(`Added ${title} to the queue`);
+    // Through the room's own state path, never a hand-patch of the queue DOM:
+    // the snapshot that comes back is the single writer of that panel.
+    sync.syncNow?.().catch?.(() => {});
+  } catch (err) {
+    addingIds.delete(id);
+    const status = err?.status ?? 0;
+    const errCode = err?.body?.code;
+    const ended = status === 410 || errCode === 'ENDED';
+    const closed = status === 403 && (errCode === 'PRIVATE' || errCode === 'NO_GUEST');
+    if (ended || closed) {
+      closeAddPanel(ended
+        ? 'This room has ended, so no more songs can be added.'
+        : 'This room is no longer open to guests, so no more songs can be added.');
+      return;
+    }
+    const live = addButtonFor(id) ?? button;
+    if (errCode === 'QUEUE_FULL') {
+      setAddError(err?.body?.error ?? 'The queue is full, so that song was not added.');
+    } else if (errCode === 'IN_QUEUE') {
+      setAddError('That song is already in the queue.');
+      addedIds.add(id);
+      if (live) { live.disabled = true; live.textContent = 'In queue'; }
+    } else if (status === 429) {
+      setAddError('Too many requests — wait a moment and try again.');
+    } else {
+      setAddError('Could not add that song. Try again.');
+    }
+    // The button becomes usable again unless the answer was "it is in the queue".
+    if (live && !addedIds.has(id)) {
+      live.disabled = false;
+      live.textContent = 'Add';
+    }
+  }
+}
+
+if (addForm && addInput) {
+  addForm.addEventListener('submit', (e) => {
+    e.preventDefault();
+    clearTimeout(addDebounce);
+    addDebounce = null;
+    runSearch(addInput.value);
+  });
+  addInput.addEventListener('input', () => {
+    clearTimeout(addDebounce);
+    // A search runs on its own so nobody has to find the button; the button
+    // stays for Enter and for people who prefer to press it.
+    addDebounce = setTimeout(() => { addDebounce = null; runSearch(addInput.value); }, ADD_DEBOUNCE_MS);
+  });
+  addInput.addEventListener('keydown', (e) => {
+    if (e.key !== 'Escape') return;
+    clearTimeout(addDebounce);
+    addDebounce = null;
+    addToken += 1;
+    addTracks = [];
+    addInput.value = '';
+    if (addResults) { addResults.innerHTML = ''; addResults.removeAttribute('aria-busy'); }
+    if (addSubmit) addSubmit.disabled = false;
+    setAddError(null);
+    setAddHint(IDLE_HINT);
+  });
+  addResults?.addEventListener('click', (e) => {
+    const button = e.target.closest?.('[data-add-video-id]');
+    if (!button) return;
+    const id = button.dataset.addVideoId;
+    addTrack(addTracks.find((t) => String(t.videoId) === id), button);
+  });
+}
+
+
 const sync = createRoomSync({
   api,
   audio,
@@ -737,6 +1024,7 @@ const sync = createRoomSync({
       if (!snapshot) return;
       paintTrack(snapshot.track ?? null);
       paintQueue(snapshot);
+      refreshAddResults();
       paintRoom(snapshot);
       paintListeners();
       // The venue is a view of the same snapshot: it never fetches, and it

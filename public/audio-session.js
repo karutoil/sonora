@@ -137,5 +137,9 @@ export function createAudioSession({
     onResume,
     /** False on every browser that does not implement the Audio Session API. */
     get supported() { return Boolean(session); },
+    /** Read-only views for diagnostics and entry guards — the module owns the
+     *  session, so the player never touches navigator.audioSession itself. */
+    get type() { try { return session?.type ?? null; } catch { return null; } },
+    get state() { try { return session?.state ?? null; } catch { return null; } },
   };
 }

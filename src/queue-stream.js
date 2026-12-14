@@ -24,12 +24,14 @@
 //      script at a track boundary, and every response is finite.
 //
 // So a plan is a list of cached tracks, and the route serves it as a live HLS
-// session: a fast "head" burst of the first ~30 s (so playback can start within
-// a second of the screen locking), then a real-time "tail" that keeps cutting
-// 6 s segments ahead of the listener, with the playlist window sliding forward.
-// The list repeats until it covers a day, so a phone locked overnight never
-// runs out; when it does reach the end the playlist carries `#EXT-X-ENDLIST`
-// and the client's existing end handling takes over.
+// session: the playlist names the slice of the plan the listener is inside, and
+// every segment it names that is not on disk yet is cut right there, on demand
+// (one ffmpeg per segment, ~a fraction of a second each). There is no paced
+// head/tail burst and no background producer — the window slides with what the
+// client actually fetches, so a suspended page produces nothing at all. The
+// list repeats until it covers a day, so a phone locked overnight never runs
+// out; when the playhead does reach the end the playlist carries
+// `#EXT-X-ENDLIST` and the client's existing end handling takes over.
 //
 // Plans are short-lived, per-user, and bound to the account that asked for
 // them — the route is a *player* endpoint, not a way to fetch arbitrary tracks
@@ -38,12 +40,34 @@
 
 import { spawn } from 'node:child_process';
 import fsp from 'node:fs/promises';
-import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import crypto from 'node:crypto';
 import { audioPath, cachedAudio, ensureAudio } from './audio.js';
 import { config } from './config.js';
+
+// ── logging ─────────────────────────────────────────────────────────────
+// This module runs *inside* the server's request handlers, but most of what it
+// has to say is about work no request is waiting for (a cut that failed, a
+// session the sweeper reaped). It therefore takes the app's pino instance once,
+// at boot, through this seam: a module-level import of the server would be a
+// cycle, and a test that drives the module directly gets a silent default.
+let log = null;
+
+/** Wire this module's log lines to the server's logger (see src/server.js). */
+export function setQueueStreamLogger(l) {
+  log = l ?? null;
+}
+
+/**
+ * One greppable line, never a throw. A logger that is missing (tests) or that
+ * itself fails must not turn a cut failure into a request failure.
+ */
+function emit(level, obj, msg) {
+  try {
+    log?.[level]?.(obj, msg);
+  } catch { /* logging is diagnostics, never control flow */ }
+}
 
 /** A valid YouTube video id, as src/audio.js defines it. */
 const VIDEO_ID = /^[A-Za-z0-9_-]{11}$/;
@@ -88,8 +112,6 @@ const MAX_CUTS_PER_SESSION = 2;
 
 /** Segment length. 6 s is the HLS sweet spot: few requests, small join latency. */
 export const SEGMENT_MS = 6000;
-/** The burst that makes playback start immediately instead of one segment in. */
-const HEAD_MS = 30_000;
 /** How far ahead of the playhead the playlist keeps segments listed. */
 const LEAD_MS = 3 * SEGMENT_MS;
 /** A session whose client has gone quiet is torn down after this. */
@@ -281,11 +303,23 @@ export async function planQueueStream({ userId, videoIds }) {
 
   prunePlans();
   const token = crypto.randomBytes(18).toString('base64url');
-  plans.set(token, { userId, tracks, at: Date.now() });
+  // `lastConsumedMs`/`lastK` live on the plan, not the session: the session is
+  // torn down after SESSION_IDLE_MS and the position the listener actually
+  // reached has to outlive it (see resumeAnchor).
+  plans.set(token, {
+    userId, tracks, at: Date.now(), lastConsumedMs: 0, lastK: null,
+  });
   return { token, tracks };
 }
 
-/** The plan behind a token, if it belongs to `userId` and has not expired. */
+/**
+ * The plan behind a token, if it belongs to `userId` and has not expired.
+ *
+ * A hit refreshes the plan's clock: the TTL is there to reclaim plans nobody
+ * uses any more, and a plan that is still opening sessions for a listener must
+ * not expire in the middle of a lock (the next-day dead play in the recovery
+ * plan's §1(c) was exactly that: an 8 h TTL over an overnight listener).
+ */
 export function getPlan(token, userId) {
   if (typeof token !== 'string' || !token) return null;
   const plan = plans.get(token);
@@ -295,6 +329,7 @@ export function getPlan(token, userId) {
     return null;
   }
   if (plan.userId !== userId) return null;
+  plan.at = Date.now();
   return plan;
 }
 
@@ -463,9 +498,11 @@ export async function openQueueStream(tracks, atMs, userId = null) {
   // dir exists, so a refusal costs nothing; released in `cleanup`, which is the
   // one path every teardown takes (DELETE, the idle sweeper, forgetPlans).
   if (userId != null && (streamsByUser.get(userId) ?? 0) >= MAX_STREAMS_PER_USER) {
+    emit('info', { userId, activeStreams }, 'queue-stream busy');
     throw busy(`Account ${userId} already has ${MAX_STREAMS_PER_USER} open streams.`);
   }
   if (activeStreams >= MAX_ACTIVE_STREAMS) {
+    emit('info', { userId, activeStreams }, 'queue-stream busy');
     throw busy(`Already producing ${MAX_ACTIVE_STREAMS} streams.`);
   }
   const dir = await fsp.mkdtemp(path.join(os.tmpdir(), QUEUE_DIR_PREFIX));
@@ -484,7 +521,9 @@ export async function openQueueStream(tracks, atMs, userId = null) {
     anchorSeq: Math.floor(anchor / SEGMENT_MS),
     /** seq -> { startMs, endMs }; the file is `seg%06d.ts` under `dir`. */
     segMeta: new Map(),
-    /** seq -> in-flight production promise, so concurrent asks share one cut. */
+    /** seq -> { gen, job }: in-flight production, so concurrent asks share one
+     *  cut — but only within a generation, since a cut from the previous anchor
+     *  carries the wrong PTS. */
     producing: new Map(),
     /** The listener's playhead, moved by what it fetches (see noteSegmentFetch). */
     nowMs: anchor,
@@ -560,6 +599,68 @@ function slotAudioMs(session, seq) {
   return Math.max(500, gridEnd - gridStart);
 }
 
+/**
+ * The plan tracks a slice of the timeline passes through.
+ *
+ * Both the cache pin and the route's "re-ensure the sources of an empty
+ * window" need this, and both are 1 s-granular: a track shorter than that
+ * cannot be played anyway (probeDuration drops anything under 1 s).
+ */
+export function tracksForRange(tracks, fromMs, toMs) {
+  const list = Array.isArray(tracks) ? tracks : [];
+  const lengths = list.map((t) => Math.max(0, Number(t.durationMs) || 0));
+  const total = lengths.reduce((a, b) => a + b, 0);
+  if (!(total > 0)) return [];
+  const norm = (ms) => ((Math.round(Number(ms) || 0) % total) + total) % total;
+  const from = norm(fromMs);
+  const to = toMs == null ? from : norm(toMs);
+  const span = toMs == null ? total : ((((to - from) % total) + total) % total || total);
+  const ids = new Set();
+  for (let off = 0; off <= span; off += 1000) {
+    let pos = (from + off) % total;
+    for (let i = 0; i < list.length; i += 1) {
+      if (pos < lengths[i] || i === list.length - 1) { ids.add(list[i].videoId); break; }
+      pos -= lengths[i];
+    }
+  }
+  return [...ids];
+}
+
+/** The plan tracks a playlist window covers (see tracksForRange). */
+export function tracksForWindow(session, seqs) {
+  const list = (Array.isArray(seqs) ? seqs : []).filter((seq) => Number.isInteger(seq) && seq >= 0);
+  if (!list.length) return [];
+  const from = Math.min(...list) * SEGMENT_MS;
+  const to = Math.min((Math.max(...list) + 1) * SEGMENT_MS, session.coverEnd);
+  return tracksForRange(session.tracks, from, to);
+}
+
+/**
+ * Pin a slice's source files against the audio cache's own eviction.
+ *
+ * `pruneTo` evicts by **atime** with a ten-minute grace, and an ffmpeg read
+ * under `relatime` does not refresh atime — so once the cache is over budget a
+ * track inside a live plan could be deleted while the listener is hearing it,
+ * and every cut spanning it then fails into an empty window (the recovery
+ * plan's A6 → A4). Touching the files from here closes that hole.
+ *
+ * The touch sets atime to now and *preserves* mtime on purpose: mtime is what
+ * the cache's identity check compares, so rewriting it (as `cachedAudio`'s own
+ * LRU touch does) would invalidate the identity and cost a header re-read for a
+ * file whose bytes nobody changed. Best effort throughout — a file that has
+ * already gone is a cut that will fail and be retried by the route.
+ */
+async function pinSourceFiles(session, startMs, endMs) {
+  const ids = tracksForRange(session.tracks, startMs, endMs);
+  await Promise.all(ids.map(async (videoId) => {
+    const file = audioPath(videoId);
+    try {
+      const st = await fsp.stat(file);
+      await fsp.utimes(file, new Date(), st.mtime);
+    } catch { /* gone, or not ours to touch */ }
+  }));
+}
+
 /** Global bound on concurrent segment cuts: a scrubber must not fork a farm. */
 const MAX_CONCURRENT_CUTS = 6;
 let cutsInFlight = 0;
@@ -625,21 +726,34 @@ export async function ensureSegment(session, seq) {
       return known;
     } catch { /* evicted: fall through and cut it again */ }
   }
+  // In-flight work is keyed by generation as well as seq: a cut started under
+  // the previous anchor carries PTS relative to *that* anchor, so letting a
+  // fresh ask share it would hand the media process a segment from the wrong
+  // place (a hole in the window, or worse, a timeline discontinuity). A
+  // mismatch starts a new cut instead.
   const pending = session.producing.get(seq);
-  if (pending) return pending;
+  if (pending && pending.gen === session.gen) return pending.job;
   const job = (async () => {
     const gen = session.gen;
     const { start, end } = segRange(session, seq);
     if (!(end > start)) return null;
+    // Torn down while this cut was still queued behind a permit: produce
+    // nothing. The temp dir is gone, so writing into it would only recreate it.
+    if (session.closed) return null;
     // The slice's own length along the plan, which is what the segmenter must
     // be told to cut: at a track seam the grid length and the audio length
     // disagree by the seam's packet overshoot, and trusting the grid produces
     // sliver segments (see slotAudioMs).
     const sliceMs = slotAudioMs(session, seq);
+    // Pin this slice's source files against the cache's atime prune *before*
+    // ffmpeg opens them (see pinSourceFiles): a pruned source is the main way a
+    // cut fails, and a failed cut is how a live window empties.
+    await pinSourceFiles(session, start, end);
     const listFile = path.join(session.dir, `cut${String(seq).padStart(6, '0')}.txt`);
     const tmpFile = path.join(session.dir, `cut${String(seq).padStart(6, '0')}.ts`);
     await fsp.writeFile(listFile, concatSlice(session.tracks, start, end), { mode: 0o600 });
     let ok = false;
+    let failure = null;
     // Two permits per session, then one of the six host-wide ones: a client
     // seeking across a long plan can only ever hold its own share of the farm.
     await session.cutGate.take();
@@ -677,6 +791,7 @@ export async function ensureSegment(session, seq) {
         // runChild's deadline has already SIGKILLed the process group, and the
         // permit is released below either way.
         ok = result?.code === 0;
+        failure = result;
       } finally {
         freeCutSlot();
       }
@@ -684,7 +799,18 @@ export async function ensureSegment(session, seq) {
       session.cutGate.release();
       void fsp.rm(listFile, { force: true }).catch(() => {});
     }
-    if (!ok) { void fsp.rm(tmpFile, { force: true }).catch(() => {}); return null; }
+    if (!ok) {
+      // The one line that answers "why did the window go empty": ffmpeg's own
+      // reason, tail-bounded so a concat list of paths cannot flood the log.
+      if (failure == null) emit('warn', { bin: 'ffmpeg' }, 'queue-stream child deadline kill');
+      else {
+        emit('warn', {
+          token: session.token, seq, stderr: String(failure.out ?? '').slice(-500),
+        }, 'queue-stream cut failed');
+      }
+      void fsp.rm(tmpFile, { force: true }).catch(() => {});
+      return null;
+    }
     const durationMs = await probeFileDuration(tmpFile);
     // A sub-second result is an ffmpeg artifact, not audio anyone should play.
     if (!durationMs || durationMs < 1000) {
@@ -695,7 +821,9 @@ export async function ensureSegment(session, seq) {
     // relative to the *old* anchor, and serving it would restart the media
     // timeline at the wrong place. Checked once here (cheap early out) and once
     // more after the rename, which is the only place the answer cannot go stale.
-    if (gen !== session.gen) {
+    // A session torn down in the meantime must not be revived either: its temp
+    // dir has been removed, and a rename here would recreate it.
+    if (session.closed || gen !== session.gen) {
       void fsp.rm(tmpFile, { force: true }).catch(() => {});
       return null;
     }
@@ -707,7 +835,7 @@ export async function ensureSegment(session, seq) {
     // honoured: a cut that finished during the seek used to be renamed in
     // afterwards, reviving a stale segment the seek had just deleted — with PTS
     // relative to the old anchor — after the playlist had already listed it.
-    if (gen !== session.gen) {
+    if (session.closed || gen !== session.gen) {
       await fsp.rm(file, { force: true }).catch(() => {});
       return null;
     }
@@ -720,11 +848,12 @@ export async function ensureSegment(session, seq) {
     evictExcessSegments(session);
     return meta;
   })();
-  session.producing.set(seq, job);
+  session.producing.set(seq, { gen: session.gen, job });
   try {
     return await job;
   } finally {
-    session.producing.delete(seq);
+    // Only clear our own entry: a newer generation may already have replaced it.
+    if (session.producing.get(seq)?.job === job) session.producing.delete(seq);
   }
 }
 
@@ -748,10 +877,51 @@ export function windowSeqs(session, nowMs) {
   return out;
 }
 
-/** Register a live session under its token (the route does this once). */
-export function attachSession(token, session) {
+/**
+ * Register a live session under its token and return the one that is live.
+ *
+ * Two first playlist requests race on a cold open (the media process retries a
+ * playlist it has not got yet, and an app can issue two loads), and the map
+ * used to be overwritten: the loser's session was never closed, so its
+ * `activeStreams`/`streamsByUser` counters leaked until four of them had made
+ * the account permanently BUSY (the recovery plan's A6 double-open leak).
+ * Now the loser is torn down here — its cleanup is the one path that releases
+ * the counters — and the caller carries on with the session that owns the token.
+ */
+export async function attachSession(token, session) {
+  const existing = sessions.get(token);
+  if (existing && !existing.closed) {
+    emit('info', { token, reason: 'superseded' }, 'queue-stream session closed');
+    await session.cleanup?.().catch(() => {});
+    return existing;
+  }
   session.token = token;
   sessions.set(token, session);
+  emit('info', {
+    token, userId: session.userId, tracks: session.tracks.length, at: session.anchorMs,
+  }, 'queue-stream session opened');
+  return session;
+}
+
+/**
+ * Where a re-opened session should start.
+ *
+ * The idle sweeper closes a session after two quiet minutes while the plan
+ * outlives it, so the poll that follows a long teardown used to anchor at the
+ * query's `at` — the position the element *loaded* at, which for a locked phone
+ * is hours behind the playhead. The window then jumped backwards (the device
+ * log's `seg/0` refetch), the media process stalled, and iOS closed the audio
+ * session. The position the listener actually reached is remembered on the plan
+ * (`lastConsumedMs`), so a re-poll of the *same load* (`k` unchanged) resumes
+ * there instead, forward-only. A different `k` is a fresh client load whose `at`
+ * is the truth, and it wins unchanged.
+ */
+export function resumeAnchor(plan, k, atMs) {
+  const at = Number(atMs) || 0;
+  if (!plan || k == null || plan.lastK == null || k !== plan.lastK) return at;
+  const consumed = Number(plan.lastConsumedMs) || 0;
+  if (!(consumed > 0)) return at;
+  return Math.max(at, consumed);
 }
 
 /** Look up a live session, touching its idle clock. */
@@ -766,13 +936,14 @@ export function getSession(token, userId) {
 /**
  * Tear a session down. With a `userId`, only that listener's session of this
  * token dies — a token is per-user anyway, but the check keeps the DELETE
- * route honest.
+ * route honest. `reason` is for the log line only.
  */
-export function closeSession(token, userId = null) {
+export function closeSession(token, userId = null, reason = 'request') {
   const session = sessions.get(token);
   if (!session) return;
   if (userId != null && session.userId !== userId) return;
   sessions.delete(token);
+  emit('info', { token, reason }, 'queue-stream session closed');
   void session.cleanup?.();
 }
 
@@ -802,6 +973,24 @@ export function noteSegmentFetch(session, seq) {
   if (!meta) return;
   if (meta.startMs >= session.nowMs - 500) session.nowMs = meta.startMs;
   session.lastSegAt = Date.now();
+  // Remember the position on the plan too: the session dies after two quiet
+  // minutes, the plan does not, and this is what lets the poll that follows a
+  // teardown resume where the listener was (see resumeAnchor).
+  rememberConsumed(session);
+}
+
+/**
+ * Persist a session's position/k on its plan.
+ *
+ * Silent when the session has no plan behind it (a module-level test, or a
+ * token whose plan was pruned): the session is self-sufficient without it.
+ */
+function rememberConsumed(session) {
+  if (!session.token) return;
+  const plan = plans.get(session.token);
+  if (!plan) return;
+  plan.lastConsumedMs = session.nowMs;
+  plan.lastK = session.lastK;
 }
 
 /**
@@ -817,6 +1006,10 @@ export function maybeReposition(session, atMs, k) {
   const at = ((Math.round(Number(atMs) || 0) % total) + total) % total;
   session.nowMs = at;
   session.lastSegAt = Date.now();
+  // A new load moves the remembered position with it — including *backwards*,
+  // because a backward seek is a deliberate "play from here" (see resumeAnchor
+  // for why only an unchanged `k` resumes instead of obeying `at`).
+  rememberConsumed(session);
   // Same anchor (the first playlist request of a load, or a re-entry at the
   // position the listener is already at): every cached segment's PTS is still
   // relative to it, so the cache stays — dropping it here would throw away the
@@ -825,6 +1018,7 @@ export function maybeReposition(session, atMs, k) {
     session.anchorSeq = seqAt(at);
     return false;
   }
+  emit('info', { token: session.token, at, k }, 'queue-stream re-anchor');
   session.anchorMs = at;
   session.anchorSeq = seqAt(at);
   // Every cached segment carries PTS relative to the *previous* anchor, so a
@@ -865,12 +1059,18 @@ export function playlistFor(session, seqs) {
   return `${lines.join('\n')}\n`;
 }
 
-/** Read one produced segment, or null when it does not exist (yet). */
-export function readSegment(session, seq) {
+/**
+ * Read one produced segment, or null when it does not exist (yet).
+ *
+ * Asynchronous on purpose (3.1 in the recovery plan): a night of listening is a
+ * segment read every six seconds per listener, and a synchronous read of a
+ * ~120 KB file is event-loop time taken from every other request on the host.
+ */
+export async function readSegment(session, seq) {
   if (!Number.isInteger(seq) || seq < 0) return null;
   const file = path.join(session.dir, `seg${String(seq).padStart(6, '0')}.ts`);
   try {
-    return fs.readFileSync(file);
+    return await fsp.readFile(file);
   } catch {
     return null;
   }
@@ -922,8 +1122,14 @@ function evictExcessSegments(session) {
 let sweeper = setInterval(() => {
   const now = Date.now();
   for (const [token, session] of sessions) {
-    if (now - (session.lastFetch ?? session.createdAt) > SESSION_IDLE_MS) closeSession(token);
-    else evictSegments(session);
+    const quietMs = now - (session.lastFetch ?? session.createdAt);
+    if (quietMs > SESSION_IDLE_MS) {
+      // A greppable line for the case that used to be invisible: the session
+      // behind a locked phone's playlist is gone, so the next poll re-opens one
+      // (and, with resumeAnchor, does so where the listener actually was).
+      emit('info', { token, quietMs }, 'queue-stream idle teardown');
+      closeSession(token, null, 'idle');
+    } else evictSegments(session);
   }
   for (const [token, plan] of plans) {
     if (now - plan.at > PLAN_TTL_MS && !sessions.has(token)) plans.delete(token);
@@ -951,6 +1157,7 @@ export async function closeQueueStreams() {
   for (const token of [...sessions.keys()]) {
     const session = sessions.get(token);
     if (!session) continue;
+    emit('info', { token, reason: 'shutdown' }, 'queue-stream session closed');
     // Awaited rather than fire-and-forget: this is an exit path, and the rm has
     // to have happened before the caller believes the temp dirs are gone.
     await session.cleanup().catch(() => {});
@@ -970,8 +1177,24 @@ export async function closeQueueStreams() {
 
 /** Test seam: forget every plan and tear every session down. */
 export function forgetPlans() {
-  for (const token of [...sessions.keys()]) closeSession(token);
+  for (const token of [...sessions.keys()]) closeSession(token, null, 'forget');
   plans.clear();
+}
+
+/**
+ * Test seam: the module's live counters.
+ *
+ * The leak these exist for (A6's double-open) is invisible from the outside
+ * until the fourth one has made an account permanently BUSY, so an assertion
+ * has to read `activeStreams` and the per-user map directly.
+ */
+export function queueStreamCounters() {
+  return {
+    activeStreams,
+    sessions: sessions.size,
+    plans: plans.size,
+    streamsByUser: Object.fromEntries(streamsByUser),
+  };
 }
 
 // Re-exported for the route: the caller must know whether the id is even a

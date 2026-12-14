@@ -204,6 +204,35 @@ const clampPosition = (value, track) => {
   return max != null ? Math.min(n, max) : n;
 };
 
+/** Point the playhead at a track and start playing it. */
+function jumpTo(state, index, now) {
+  state.index = index;
+  state.positionMs = 0;
+  state.anchorAt = now;
+  state.playing = true;
+}
+
+/**
+ * Append one track to a room's queue — the whole of the collaborative half.
+ *
+ * Shared by the member command and the guest command on purpose: a guest add
+ * must be validated and applied exactly like a member add, so there is one
+ * implementation of "what adding a song does" and no second one to drift.
+ */
+function queueAddTrack(state, body, now) {
+  const track = normaliseTrack(body.track ?? body);
+  if (!track) throw new RoomError(400, 'BAD_INPUT', 'That track cannot be added.');
+  if (state.queue.length >= MAX_QUEUE) throw new RoomError(409, 'QUEUE_FULL', 'This room’s queue is full.');
+  const dupe = state.queue.findIndex((t) => t.videoId === track.videoId);
+  // Repeating an add remains a 409 no-op. Validate first so even the global
+  // catalogue, not just this room's queue and revision, is left untouched.
+  if (dupe >= 0) throw new RoomError(409, 'IN_QUEUE', 'That track is already in the queue.');
+  upsertTrack(track);
+  // Adding to an empty room starts it: silence with a queue is a bug.
+  if (!state.queue.length) jumpTo(state, 0, now);
+  state.queue.push(track);
+}
+
 const nowIso = () => new Date().toISOString();
 
 /**
@@ -888,12 +917,7 @@ export function applyCommand(code, user, body = {}) {
     playing: ph.playing,
     updatedBy: { id: user.id, name: user.name },
   };
-  const jump = (index) => {
-    state.index = index;
-    state.positionMs = 0;
-    state.anchorAt = now;
-    state.playing = true;
-  };
+  const jump = (index) => jumpTo(state, index, now);
 
   switch (type) {
     case 'play': {
@@ -954,17 +978,7 @@ export function applyCommand(code, user, body = {}) {
       break;
     }
     case 'queue-add': {
-      const track = normaliseTrack(body.track ?? body);
-      if (!track) throw new RoomError(400, 'BAD_INPUT', 'That track cannot be added.');
-      if (state.queue.length >= MAX_QUEUE) throw new RoomError(409, 'QUEUE_FULL', 'This room’s queue is full.');
-      const dupe = state.queue.findIndex((t) => t.videoId === track.videoId);
-      // Repeating an add remains a 409 no-op. Validate first so even the global
-      // catalogue, not just this room's queue and revision, is left untouched.
-      if (dupe >= 0) throw new RoomError(409, 'IN_QUEUE', 'That track is already in the queue.');
-      upsertTrack(track);
-      // Adding to an empty room starts it: silence with a queue is a bug.
-      if (!state.queue.length) jump(0);
-      state.queue.push(track);
+      queueAddTrack(state, body, now);
       break;
     }
     case 'queue-remove': {
@@ -1016,6 +1030,68 @@ export function applyCommand(code, user, body = {}) {
   const snapshot = snapshotFor(getRoomRow(code), { userId: user.id });
   publish(code, 'state', snapshot);
   // Arm the derived end broadcast for whatever this command started.
+  scheduleEnd(code);
+  return snapshot;
+}
+
+/** The one intent an anonymous listener may carry out. Everything else is transport. */
+const GUEST_COMMANDS = new Set(['queue-add']);
+
+/**
+ * Apply one intent from an anonymous public-room listener.
+ *
+ * A guest has no `room_members` row and must never get one, so this deliberately
+ * does NOT go through applyCommand: loosening that function's membership check
+ * would make every transport command available to anyone with a link. Instead
+ * the vocabulary is closed to `queue-add` *before* anything is read, and the
+ * add itself is the same `queueAddTrack` a member's add runs.
+ *
+ * `control: 'host'` does not restrict a guest: the policy says "members may only
+ * add to the queue", and a queue is a suggestion rather than an interruption.
+ * That is the same reading members get, so a guest and a member in the same
+ * host-controlled room can do exactly the same (single) thing.
+ *
+ * The state is written without an actor: `updatedBy` carries an account id and
+ * display name, and a guest has no identity to carry — the broadcast therefore
+ * goes out in the guest/public shape and every subscriber is shaped per viewer
+ * by publish().
+ */
+export function applyGuestCommand(code, guest, body = {}) {
+  const type = String(body?.type ?? '');
+  if (!GUEST_COMMANDS.has(type)) {
+    throw new RoomError(403, 'GUEST_LISTENER', 'Guests can add songs, not control playback.');
+  }
+  const row = assertOpen(mustGetRoom(code));
+  if (row.visibility !== 'public') {
+    throw new RoomError(403, 'PRIVATE', 'This room is private. Sign in and ask the host to invite you.');
+  }
+  // A guest identity is minted per room by the route layer; a token that names
+  // another room must not be usable here even if it reached this function.
+  if (guest?.code && guest.code !== code) {
+    throw new RoomError(403, 'NO_GUEST', 'Open this room to listen.');
+  }
+
+  const base = parseRoomState(row) ?? { queue: [], index: 0, positionMs: 0, playing: false };
+  const now = Date.now();
+  const ph = derivePlayhead(base, now);
+  const state = {
+    ...base,
+    queue: [...ph.queue],
+    index: ph.index,
+    positionMs: ph.positionMs,
+    anchorAt: now,
+    playing: ph.playing,
+    // Deliberately no `updatedBy`: guests have no identity by design, and an
+    // invented one would put a name in every member's state frame.
+    updatedBy: null,
+  };
+  queueAddTrack(state, body, now);
+
+  updateRoomState(code, { state, rev: row.rev + 1, updatedAt: nowIso() });
+  // Same broadcast as a member command; publish() re-shapes the frame per
+  // subscriber, so guests get the roster-free public shape and members theirs.
+  const snapshot = publicSnapshot(code);
+  publish(code, 'state', snapshot);
   scheduleEnd(code);
   return snapshot;
 }

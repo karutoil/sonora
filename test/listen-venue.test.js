@@ -524,3 +524,88 @@ test('on a phone the room is shown whole, above its cards',
     assert.ok(layout.figures >= 1, 'the crowd is drawn');
     assert.deepEqual(layout.errors, []);
   });
+
+test('“Add a song” hands off to the player view and puts the cursor in the field',
+  { skip: !CHROME && 'chromium not installed' }, async () => {
+    const cookie = await hostCookie();
+    const room = await createRoom(cookie, {
+      visibility: 'public', control: 'everyone', playing: true, positionMs: 20_000,
+      index: 0, queue: queueOf(3),
+    });
+
+    await browser.viewport({ width: 1280, height: 900 });
+    await openVenue(room.code);
+
+    // The control is a hand-off, not an action: it must exist in the venue, and
+    // it must not be a transport control in disguise.
+    const control = await browser.eval(`(() => {
+      const b = document.getElementById('listen-venue-add');
+      return b ? { label: b.textContent.trim(), title: b.getAttribute('title') } : null;
+    })()`);
+    assert.ok(control, 'the venue offers a way to add a song');
+    assert.match(control.label, /Add a song/, `and says so in words (${control.label})`);
+
+    // Nothing was fetched and no command was sent: the venue is still a view.
+    await browser.eval(`(() => {
+      window.__requests = [];
+      const pass = window.fetch.bind(window);
+      window.fetch = (input, init) => {
+        const raw = typeof input === 'string' ? input : (input?.url ?? String(input));
+        window.__requests.push({ url: raw, method: String(init?.method ?? 'GET').toUpperCase() });
+        return pass(input, init);
+      };
+    })()`);
+    await browser.eval(`window.__marker = 'still-here'`);
+    await browser.eval(`document.getElementById('listen-venue-add').click()`);
+
+    await browser.waitFor(`document.body.dataset.view === 'player'`, 10_000);
+    await browser.waitFor(`document.activeElement?.id === 'listen-add-input'`, 10_000);
+
+    const handed = await browser.eval(`({
+      view: document.body.dataset.view,
+      focused: document.activeElement?.id ?? null,
+      layoutShown: getComputedStyle(document.querySelector('.layout')).display !== 'none',
+      requests: window.__requests.filter((r) => /\\/command$/.test(r.url)),
+      marker: window.__marker,
+      paused: document.getElementById('listen-audio').paused,
+      errors: window.__errors,
+    })`);
+    assert.equal(handed.view, 'player', 'the page switched back to the player view');
+    assert.equal(handed.focused, 'listen-add-input', 'with the cursor in the add-song field');
+    assert.equal(handed.layoutShown, true, 'which is really on screen');
+    assert.deepEqual(handed.requests, [], 'and the venue sent no command of its own');
+    assert.equal(handed.marker, 'still-here', 'the page was not reloaded');
+    assert.equal(handed.paused, false, 'and the music never stopped');
+    assert.deepEqual(handed.errors, [], `no errors (${handed.errors})`);
+  });
+
+test('“Add a song” degrades quietly when the page has no add-song field',
+  { skip: !CHROME && 'chromium not installed' }, async () => {
+    const cookie = await hostCookie();
+    const room = await createRoom(cookie, {
+      visibility: 'public', control: 'everyone', playing: true, positionMs: 0,
+      index: 0, queue: queueOf(3),
+    });
+
+    await browser.viewport({ width: 1280, height: 900 });
+    await openVenue(room.code);
+    // The field is part of the page contract, not of the venue module: an older
+    // page (or a room that withdrew the form) simply has none.
+    await browser.eval(`document.getElementById('listen-add-input').remove()`);
+
+    await browser.eval(`document.getElementById('listen-venue-add').click()`);
+    await browser.waitFor(`document.body.dataset.view === 'player'`, 10_000);
+    // Give the deferred retries (next frame, then 250 ms) room to run.
+    await new Promise((r) => setTimeout(r, 600));
+
+    const degraded = await browser.eval(`({
+      view: document.body.dataset.view,
+      layoutShown: getComputedStyle(document.querySelector('.layout')).display !== 'none',
+      paused: document.getElementById('listen-audio').paused,
+      errors: window.__errors,
+    })`);
+    assert.equal(degraded.view, 'player', 'the player view is still the outcome');
+    assert.equal(degraded.layoutShown, true, 'and it is showing');
+    assert.equal(degraded.paused, false, 'with the music untouched');
+    assert.deepEqual(degraded.errors, [], `and nothing thrown (${degraded.errors})`);
+  });

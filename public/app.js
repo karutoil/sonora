@@ -517,6 +517,9 @@ const rooms = createRoomSync({
       updateRoomPill();
       updatePlayer();
       if (state.page === 'room') paintRoom();
+      // An open "Add a song" sheet follows the room: a song somebody else just
+      // queued must read "In queue" here too, without rebuilding the rows.
+      refreshRoomAddRows();
     },
     onMembers: (list, guestCount) => {
       state.roomMembers = Array.isArray(list) ? list : [];
@@ -3461,6 +3464,59 @@ function releaseFailedClaim(before) {
   state.sessionBlocked = before.blocked;
 }
 
+/**
+ * An explicit play intent (the transport button, the lock screen) is the
+ * listener saying "play now". The sticky give-ups exist to stop AUTONOMOUS
+ * churn — they must not refuse a person: clear them, and give a stream that
+ * was blocked for failures (not an engine refusal) one more probe.
+ */
+function userPlayIntent() {
+  state.userPause = false;
+  state.resumeOnVisible = false;
+  state.resumeWanted = false;
+  state.resumeAttempts = 0;
+  state.failures = 0;
+  if (state.streamBlocked !== 'not-supported') {
+    state.streamBlocked = false;
+    state.streamFails = 0;
+    state.streamCooldownUntil = 0;
+  }
+}
+
+/**
+ * The unwedge net: if an explicit play does not reach `playing` within 2.5 s,
+ * the source is wedged (a stalled HLS load iOS will not restart, or a renderer
+ * attached to a dead audio session). Force ONE source reset — a fresh src is
+ * the only thing short of a force-quit that rebuilds the pipeline — and report
+ * it. One reset per intent; a real `playing` cancels the watch.
+ */
+function armPlayIntentWatch() {
+  clearTimeout(state.playIntentWatch);
+  const intentAt = Date.now();
+  state.playIntentAt = intentAt;
+  state.playIntentWatch = setTimeout(() => {
+    if (state.playIntentAt !== intentAt) return;
+    state.playIntentAt = null;
+    if (state.userPause) return; // the listener changed their mind mid-watch
+    // A load still in progress is not a wedge: a cold track can legitimately
+    // take up to ~140 s to first byte (download slot + yt-dlp), and reassigning
+    // src here would abort the shared download job for every waiter. Only a
+    // source that HAS data (or has given up fetching) and still will not play
+    // is wedged.
+    if (audio.networkState === HTMLMediaElement.NETWORK_LOADING && audio.readyState < 3) return;
+    clientReport('live-unwedge', {
+      streaming: Boolean(state.streaming),
+      readyState: audio.readyState,
+      err: audio.error?.code ?? null,
+    });
+    if (state.streaming) {
+      leaveQueueStream();
+    } else if (current()) {
+      playIndex(state.index, { resumeMs: Math.max(0, Math.round((Number(audio.currentTime) || 0) * 1000)) });
+    }
+  }, 2500);
+}
+
 function playPause() {
   if (!current()) return;
   if (rooms.active) {
@@ -3477,21 +3533,33 @@ function playPause() {
     return;
   }
   if (audio.paused) {
-    claimAudioSession();
+    userPlayIntent();
+    // The repair CYCLE, not the cheap claim: re-asserting 'playback' against
+    // WebKit's category cache is a no-op (public/audio-session.js rule 3), and
+    // this tap is the listener's one gesture when the sound is gone.
+    repairAudioSession({ force: true });
     // An explicit play here is the one action that may take the session back
     // from another device. If the browser refuses the play, the claim is
     // rolled back below so a later save does not steal the session.
     const before = { hasPlayed: state.hasPlayed, blocked: state.sessionBlocked };
     claimSession();
-    // A rejected play() (autoplay policy, a refused stream) must not leave
-    // this device claiming the session either: releaseFailedClaim restores
-    // the reader state, so the next /api/now save cannot send takeover:true
-    // at the device that is actually playing.
-    audio.play().catch((err) => {
-      if (!audio.paused) return;
-      releaseFailedClaim(before);
-      notify(err.message);
-    });
+    if (state.streaming && (audio.error || streamStallSince)) {
+      // The stream src is provably dead: hand back to per-track at the mapped
+      // position instead of play()ing a source that cannot start again.
+      leaveQueueStream();
+      armPlayIntentWatch();
+    } else {
+      // A rejected play() (autoplay policy, a refused stream) must not leave
+      // this device claiming the session either: releaseFailedClaim restores
+      // the reader state, so the next /api/now save cannot send takeover:true
+      // at the device that is actually playing.
+      audio.play().catch((err) => {
+        if (!audio.paused) return;
+        releaseFailedClaim(before);
+        notify(err.message);
+      });
+      armPlayIntentWatch();
+    }
     state.playing = true;
   } else {
     // A person pressing pause: any source swap in flight is over as far as the
@@ -3499,6 +3567,9 @@ function playPause() {
     // drops the next pause save and the next natural `ended`).
     state.switching = false;
     state.userPause = true;
+    // A pause cancels any pending unwedge reset from the previous play tap.
+    state.playIntentAt = null;
+    clearTimeout(state.playIntentWatch);
     // A deliberate pause ends the interruption recovery too: leaving the intent
     // armed would let the hidden watchdog start the music again a few seconds
     // after the listener stopped it on purpose.
@@ -5127,6 +5198,12 @@ document.addEventListener('submit', async (e) => {
     return;
   }
 
+  if (e.target.id === 'room-add-song-form') {
+    e.preventDefault();
+    submitRoomAddSearch();
+    return;
+  }
+
   if (e.target.id === 'playlist-form') {
     e.preventDefault();
     await createPlaylistFromForm(e.target);
@@ -5451,7 +5528,9 @@ document.addEventListener('click', async (e) => {
     case 'retry-collection': await openCollection(id, { history: 'none' }); break;
     case 'playlist-menu': {
       contextMenu(e, [
-        { text: 'Add to queue', action: 'queue-collection', icon: 'queue', id: state.collection },
+        // In a room the queue belongs to everyone, so the item says whose queue
+        // it lands in. Outside a room it is this device's own queue.
+        { text: rooms.active ? 'Add to room queue' : 'Add to queue', action: 'queue-collection', icon: 'queue', id: state.collection },
         { text: 'Delete playlist', action: 'delete-playlist', icon: 'close', id },
       ]);
       break;
@@ -5513,6 +5592,8 @@ document.addEventListener('click', async (e) => {
     case 'room-copy': await copyRoomLink(); break;
     case 'room-share': await shareRoomLink(); break;
     case 'room-leave': await leaveRoomFromUi(); break;
+    case 'room-add-song': openRoomAddSong(); break;
+    case 'room-add-track': await addRoomTrack(d.id, el); break;
     case 'room-end': endRoomFromUi(); break;
     case 'room-make-host': {
       // Hand the seat over, from the sheet, host only. The click is optimistic
@@ -5884,8 +5965,9 @@ document.addEventListener('click', async (e) => {
       const disliked = state.disliked.has(vid);
       contextMenu(e, [
         { text: 'Play next', action: 'next', icon: 'next', id: vid },
-        // Append, unlike "Play next" which jumps the queue (see queueAdd).
-        { text: 'Add to queue', dataAction: 'queue-add', icon: 'queue', id: vid },
+        // Append, unlike "Play next" which jumps the queue (see queueAdd). In a
+        // room the queue is shared, so the item names it.
+        { text: rooms.active ? 'Add to room queue' : 'Add to queue', dataAction: 'queue-add', icon: 'queue', id: vid },
         { text: 'Add to playlist', action: 'add', icon: 'plus', id: vid },
         // Album navigation belongs on every song, including on a phone where
         // the album column of the row is hidden.
@@ -5910,6 +5992,20 @@ document.addEventListener('click', async (e) => {
 
 document.addEventListener('input', (e) => {
   const t = e.target;
+  if (t.id === 'room-add-song-q') {
+    // Same shape as the main search: type and it runs on a short debounce, but
+    // the Search button still works for anyone who prefers to press it.
+    clearRoomAddTimer();
+    const q = t.value.trim();
+    if (!q) {
+      roomAddSeq += 1;
+      const box = $('room-add-song-results');
+      if (box) box.innerHTML = roomAddEmpty(ROOM_ADD_IDLE);
+      return;
+    }
+    roomAddTimer = setTimeout(() => { roomAddTimer = null; void runRoomAddSearch(q); }, 350);
+    return;
+  }
   if (t.id === 'primary-search') {
     state.search = t.value;
     document.title = pageTitle();
@@ -6055,7 +6151,22 @@ document.addEventListener('keydown', (e) => {
 
   if (e.key === 'Escape') {
     if (!$('context-menu').hidden || !$('profile-menu').hidden) { closeMenus(); return; }
-    if (!$('form-overlay').hidden) return closeFormSheet();
+    if (!$('form-overlay').hidden) {
+      // Escape clears the room's add-a-song field first; a second one closes the
+      // sheet, exactly like the browser's own search field.
+      const addField = $('room-add-song-q');
+      if (addField && (addField.value || $('room-add-song-results')?.querySelector('.room-add-btn'))) {
+        e.preventDefault();
+        addField.value = '';
+        clearRoomAddTimer();
+        roomAddSeq += 1;
+        const box = $('room-add-song-results');
+        if (box) box.innerHTML = roomAddEmpty(ROOM_ADD_IDLE);
+        addField.focus({ preventScroll: true });
+        return;
+      }
+      return closeFormSheet();
+    }
     if (!$('yt-overlay').hidden) return closeOverlay('yt-overlay');
     if (!$('drawer-overlay').hidden) return closeOverlay('drawer-overlay');
     if (!$('now-overlay').hidden) return closeNow();
@@ -6141,7 +6252,7 @@ function openTrackMenu(row, e) {
   const coll = row.dataset.coll || (state.page === 'collection' ? state.collection : null);
   const items = [
     { text: 'Play next', action: 'next', icon: 'next', id: vid },
-    { text: 'Add to queue', dataAction: 'queue-add', icon: 'queue', id: vid },
+    { text: rooms.active ? 'Add to room queue' : 'Add to queue', dataAction: 'queue-add', icon: 'queue', id: vid },
     { text: 'Add to playlist', action: 'add', icon: 'plus', id: vid },
     { text: 'Listen together', action: 'room', icon: 'headphones', id: vid },
     { text: 'Like', action: 'like', icon: 'heart', id: vid },
@@ -6235,6 +6346,25 @@ function roomSyncLabel() {
   return `Out of sync · ${(d / 1000).toFixed(1)}s`;
 }
 
+/** What the sync badge means, in words — shown on hover/focus, never as the label. */
+function roomSyncHint() {
+  const s = state.roomStatus;
+  if (s === 'polling') return 'The live connection dropped; this device is catching up by polling.';
+  if (s !== 'live') {
+    return ({
+      idle: 'This device is not following a room right now.',
+      connecting: 'Still connecting to the room.',
+      error: 'This device cannot reach the room right now.',
+      ended: 'The room has ended.',
+      private: 'This room is invite-only.',
+    })[s] ?? '';
+  }
+  if (state.room && !state.room.playing) return 'The room is paused, so there is nothing to keep in sync.';
+  const d = Math.abs(state.roomDriftMs);
+  if (d < 150) return 'This device is within 150 ms of the room.';
+  return `This device is ${(d / 1000).toFixed(1)}s away from the room — it is catching up.`;
+}
+
 function roomSyncState() {
   if (state.roomStatus !== 'live' && state.roomStatus !== 'polling') return 'idle';
   if (state.room && !state.room.playing) return 'idle';
@@ -6250,6 +6380,8 @@ function patchRoomSync() {
   if (el) {
     el.dataset.roomSync = roomSyncState();
     el.textContent = roomSyncLabel();
+    const hint = roomSyncHint();
+    if (hint) { el.setAttribute('title', hint); el.setAttribute('aria-description', hint); }
   }
   const online = document.querySelector('[data-room-online]');
   if (online) online.textContent = String(onlineCount());
@@ -6349,7 +6481,9 @@ function roomGate({ locked = false, code = '', room = null }) {
       ${locked ? '' : `<button class="play-btn" data-action="room-join" data-id="${esc(code)}">${icon('headphones', 'sm')} Join room</button>`}
       <button class="secondary-btn" data-page="home">Back to music</button>
     </div>
-    <p class="field-hint">Listening needs a sonora account on this instance.</p>
+    <p class="field-hint">${locked
+    ? 'The host decides who gets in. Leaving this page changes nothing.'
+    : 'Joining adds you to the room. You can leave at any time.'}</p>
   </section>`;
 }
 
@@ -6358,7 +6492,7 @@ function roomEndedPage() {
     ${emptyState({
       art: 'headphones',
       title: 'This room has ended',
-      text: state.roomError ?? 'The host closed the room. Nothing was deleted from your library.',
+      text: state.roomError ?? 'The host closed the room, so the link no longer plays. Nothing was deleted from your library.',
       actions: `<button class="play-btn" data-action="room">${icon('plus', 'sm')} Start a new room</button>
         <button class="secondary-btn" data-page="home">Back to music</button>`,
     })}
@@ -6400,7 +6534,7 @@ function roomQueueRows(room) {
   // toast; the row is still theirs to look at (and to add to), not to press.
   const locked = room.control === 'host' && room.host?.id !== state.user?.id;
   if (!queue.length) {
-    return `<p class="room-empty">The queue is empty. Open a track’s menu and choose “Add to room queue”.</p>`;
+    return `<p class="room-empty">The queue is empty. Add a song to start the room.</p>`;
   }
   return `<ol class="room-queue-list">${queue.map((x, i) => `
     <li class="room-queue-row${i === room.index ? ' is-current' : ''}${i < room.index ? ' is-past' : ''}${locked ? ' is-locked' : ''}">
@@ -6424,22 +6558,26 @@ function roomHostPanel(room) {
     <div class="room-section-head"><strong>Room settings</strong><span>Only you</span></div>
     <div class="room-setting">
       <div><strong>Who can join</strong><p>${room.visibility === 'private'
-    ? 'Only people you invite' : 'Anyone signed in with the link'}</p></div>
+    ? 'Private — only people you invite can get in' : 'Public — anyone with the link can listen'}</p></div>
       <div class="segmented" role="tablist" aria-label="Who can join">
         <button class="segment${room.visibility === 'public' ? ' is-active' : ''}" role="tab"
-          aria-selected="${room.visibility === 'public'}" data-action="room-visibility" data-value="public">Public</button>
+          aria-selected="${room.visibility === 'public'}" data-action="room-visibility" data-value="public"
+          title="Public — anyone with the link can listen">Public</button>
         <button class="segment${room.visibility === 'private' ? ' is-active' : ''}" role="tab"
-          aria-selected="${room.visibility === 'private'}" data-action="room-visibility" data-value="private">Private</button>
+          aria-selected="${room.visibility === 'private'}" data-action="room-visibility" data-value="private"
+          title="Private — only people you invite can get in">Private</button>
       </div>
     </div>
     <div class="room-setting">
       <div><strong>Who controls playback</strong><p>${room.control === 'host'
-    ? 'Only you can play, pause and skip' : 'Anyone in the room can'}</p></div>
+    ? 'Only you can play, pause and skip — everyone can still add songs' : 'Anyone in the room can play, pause and skip'}</p></div>
       <div class="segmented" role="tablist" aria-label="Who controls playback">
         <button class="segment${room.control === 'everyone' ? ' is-active' : ''}" role="tab"
-          aria-selected="${room.control === 'everyone'}" data-action="room-control" data-value="everyone">Everyone</button>
+          aria-selected="${room.control === 'everyone'}" data-action="room-control" data-value="everyone"
+          title="Everyone — anyone in the room can play, pause and skip">Everyone</button>
         <button class="segment${room.control === 'host' ? ' is-active' : ''}" role="tab"
-          aria-selected="${room.control === 'host'}" data-action="room-control" data-value="host">Only me</button>
+          aria-selected="${room.control === 'host'}" data-action="room-control" data-value="host"
+          title="Only me — you keep the transport; everyone can still add songs">Only me</button>
       </div>
     </div>
     ${room.visibility === 'private' ? `<div class="room-invite">
@@ -6457,6 +6595,7 @@ function roomHostPanel(room) {
         <button class="icon-btn" data-action="room-uninvite" data-id="${i.id}" aria-label="Remove invite for ${esc(i.name)}">${icon('close', 'sm')}</button></li>`).join('')}</ul>`
     : '<p class="field-hint">Nobody is invited yet. Switch to Private to invite people.</p>'}
     </div>` : ''}
+    <p class="field-hint room-host-note">You can leave any time and the room keeps playing. Ending it closes the link for everyone.</p>
   </div>`;
 }
 
@@ -6475,19 +6614,21 @@ function roomLivePage(room) {
         <span class="eyebrow">Listen together</span>
         <h1 class="room-title">${esc(room.host?.name ?? 'Someone')}’s room</h1>
         <div class="room-badges">
-          <span class="room-badge">${room.visibility === 'private'
+          <span class="room-badge" title="${room.visibility === 'private'
+    ? 'Private — only people the host invites can join' : 'Public — anyone with the link can listen'}">${room.visibility === 'private'
     ? `${icon('lock', 'xs')} Private` : `${icon('globe', 'xs')} Public`}</span>
           <span class="room-badge room-live"><i class="room-dot" aria-hidden="true"></i>
             <b data-room-online>${onlineCount()}</b>&nbsp;listening</span>
           <span class="room-badge room-sync" data-room-sync="${roomSyncState()}">${esc(roomSyncLabel())}</span>
-          ${room.control === 'host' ? `<span class="room-badge">${icon('shield', 'xs')} Host controls</span>` : ''}
+          ${room.control === 'host' ? `<span class="room-badge" title="${isHost
+    ? 'Host controls — only you can play, pause and skip' : `Host controls — only ${esc(room.host?.name ?? 'the host')} can play, pause and skip; you can still add songs`}">${icon('shield', 'xs')} Host controls</span>` : ''}
         </div>
       </div>
       <div class="room-actions">
         <button class="secondary-btn" data-action="room-copy">${icon('share', 'sm')} Copy link</button>
         <button class="secondary-btn" data-action="room-share"${navigator.share ? '' : ' hidden'}>Share…</button>
-        <button class="secondary-btn" data-action="room-leave">Leave</button>
-        ${isHost ? `<button class="secondary-btn danger" data-action="room-end">End room</button>` : ''}
+        <button class="secondary-btn" data-action="room-leave" title="Leave the room. It keeps playing for everyone else.">Leave</button>
+        ${isHost ? `<button class="secondary-btn danger" data-action="room-end" title="End the room for everyone. The link stops working.">End room</button>` : ''}
       </div>
     </header>
     <div class="room-now">
@@ -6514,7 +6655,9 @@ function roomLivePage(room) {
       <div class="room-people-row" data-room-people-row>${roomPeopleRowHtml(people, state.roomGuests ?? room.guests ?? 0)}</div>
     </div>
     <div class="room-queue">
-      <div class="room-section-head"><strong>Up next</strong><span>${room.queue?.length ?? 0} tracks</span></div>
+      <div class="room-section-head"><strong>Up next</strong>
+        <span class="room-queue-head-side"><span>${room.queue?.length ?? 0} tracks</span>
+          <button type="button" class="room-add-song" data-action="room-add-song">${icon('plus', 'sm')} Add a song</button></span></div>
       ${roomQueueRows(room)}
     </div>
     ${isHost ? roomHostPanel(room) : ''}
@@ -6574,7 +6717,7 @@ function roomCreateHtml() {
   const seed = state.pendingRoomSeed ?? current();
   return `<button class="modal-close" data-action="close-form" aria-label="Close">${icon('close')}</button>
     <div class="form-body"><span class="eyebrow">Listen together</span><h2>Start a room</h2>
-      <p class="form-desc">Everyone hears the same track at the same moment. Public rooms can be opened by anyone with the link — no account needed to listen.${seed
+      <p class="form-desc">Everyone hears the same track at the same moment.${seed
     ? ` It starts with <strong>${esc(seed.title ?? seed.videoId)}</strong>.` : ''}</p>
       <form id="room-create-form" novalidate>
         <fieldset class="room-choice"><legend>Who can join</legend>
@@ -6587,7 +6730,7 @@ function roomCreateHtml() {
           <label><input type="radio" name="control" value="everyone" checked>
             <span><strong>Everyone</strong><small>Anyone can play, pause and skip.</small></span></label>
           <label><input type="radio" name="control" value="host">
-            <span><strong>Only me</strong><small>Others can still suggest songs.</small></span></label>
+            <span><strong>Only me</strong><small>You keep play, pause and skip. Others can still add songs.</small></span></label>
         </fieldset>
         <p class="field-error" id="room-create-error" role="alert"></p>
         <div class="form-actions"><button type="button" class="secondary-btn" data-action="close-form">Cancel</button>
@@ -6602,7 +6745,7 @@ function roomSheetHtml(room) {
   return `<button class="modal-close" data-action="close-form" aria-label="Close">${icon('close')}</button>
     <div class="form-body"><span class="eyebrow">Listening together</span>
       <h2>${esc(room.host?.name ?? 'Someone')}’s room</h2>
-      <p class="form-desc"><span data-room-sync="${roomSyncState()}">${esc(roomSyncLabel())}</span>
+      <p class="form-desc"><span data-room-sync="${roomSyncState()}" title="${esc(roomSyncHint())}">${esc(roomSyncLabel())}</span>
         · <b data-room-online>${onlineCount()}</b> listening</p>
       <div class="room-people-row room-sheet-people">${people.map((m) => roomPersonChip(m, {
     canPromote: Boolean(iAmHost) && m.role !== 'host',
@@ -6611,8 +6754,8 @@ function roomSheetHtml(room) {
         <button class="secondary-btn" data-action="room-copy">Copy</button></div>
       <div class="form-actions">
         <button class="secondary-btn" data-action="open-room-page" data-id="${esc(room.code)}">Open room</button>
-        <button class="secondary-btn" data-action="room-leave">Leave</button>
-        ${room.host?.id === state.user?.id ? `<button class="secondary-btn danger" data-action="room-end">End</button>` : ''}
+        <button class="secondary-btn" data-action="room-leave" title="Leave the room. It keeps playing for everyone else.">Leave</button>
+        ${iAmHost ? `<button class="secondary-btn danger" data-action="room-end" title="End the room for everyone. The link stops working.">End</button>` : ''}
       </div></div>`;
 }
 
@@ -6627,6 +6770,157 @@ function openRoomSheet(trackId = null) {
     return;
   }
   openFormSheet(roomCreateHtml(), { label: 'Start a room', focus: 'input[name="visibility"]' });
+}
+
+// ── "Add a song" to the room ────────────────────────────────────────────
+//
+// A sheet rather than a menu item, because adding a song is the one thing a
+// member can do to a room — including under host-only control, where the
+// transport belongs to the host and the queue stays collaborative.
+//
+// It reuses the ordinary song search (`GET /api/search?q=…&type=song`) and the
+// ordinary `queue-add` command; there is no second code path and no new
+// endpoint. The sheet never closes itself and never reloads the page: the room's
+// own snapshot path repaints the queue underneath.
+
+const ROOM_ADD_IDLE = 'Type a song or artist, then pick one to add it for everyone.';
+const ROOM_ADD_NONE = 'No matches for that. Try another song or artist.';
+const ROOM_ADD_GENERIC = 'Could not add that song. Try again.';
+const ROOM_ADD_LIMITED = 'Too many searches — wait a moment and try again.';
+const ROOM_ADD_DUPE = 'That song is already in the queue.';
+
+/** The one line under the field: the idle hint, "no matches", or an error. */
+const roomAddEmpty = (text) => `<p class="room-add-empty">${esc(text)}</p>`;
+
+function roomAddSongHtml() {
+  return `<button class="modal-close" data-action="close-form" aria-label="Close">${icon('close')}</button>
+    <div class="form-body"><span class="eyebrow">Listen together</span><h2>Add a song to the room</h2>
+      <p class="form-desc">It goes at the end of the shared queue, and everyone hears it in turn.</p>
+      <form id="room-add-song-form" novalidate>
+        <label class="sr-only" for="room-add-song-q">Search for a song to add</label>
+        <div class="room-add-search">
+          <input id="room-add-song-q" name="q" type="search" autocomplete="off" enterkeyhint="search"
+            placeholder="Search for a song to add">
+          <button class="play-btn" type="submit">Search</button>
+        </div>
+      </form>
+      <div id="room-add-song-results" aria-live="polite">${roomAddEmpty(ROOM_ADD_IDLE)}</div>
+    </div>`;
+}
+
+function openRoomAddSong() {
+  if (!rooms.active) return;
+  openFormSheet(roomAddSongHtml(), { label: 'Add a song to the room', focus: '#room-add-song-q' });
+}
+
+/** The state of a result row's button, from what the room already holds. */
+function roomAddButtonState(videoId) {
+  const queued = (state.room?.queue ?? []).some((q) => q.videoId === videoId);
+  return queued
+    ? { label: 'In queue', disabled: true }
+    : { label: 'Add', disabled: false };
+}
+
+function roomAddRowHtml(t) {
+  const { label, disabled } = roomAddButtonState(t.videoId);
+  return `<div class="pick-row room-add-row">
+    ${cover(null, 'cover sm', t.thumb)}
+    <span class="room-add-text"><strong>${esc(t.title ?? t.videoId)}</strong><small>${esc(t.channel ?? '')}</small></span>
+    <span class="duration">${Number.isFinite(t.durationS) && t.durationS > 0 ? fmt(t.durationS) : ''}</span>
+    <button type="button" class="room-add-btn" data-action="room-add-track" data-id="${esc(t.videoId)}"
+      data-title="${esc(t.title ?? t.videoId)}"${disabled ? ' disabled' : ''}
+      aria-label="${label} ${esc(t.title ?? t.videoId)}">${label}</button>
+  </div>`;
+}
+
+/** Repaint only the button states, so an open sheet follows the room. */
+function refreshRoomAddRows() {
+  const box = $('room-add-song-results');
+  if (!box) return;
+  for (const btn of box.querySelectorAll('.room-add-btn')) {
+    if (btn.dataset.state === 'adding' || btn.dataset.state === 'added') continue;
+    const { label, disabled } = roomAddButtonState(btn.dataset.id);
+    btn.textContent = label;
+    btn.disabled = disabled;
+    btn.setAttribute('aria-label', `${label} ${btn.dataset.title ?? ''}`.trim());
+  }
+}
+
+let roomAddTimer = null;
+let roomAddSeq = 0;
+
+function clearRoomAddTimer() {
+  if (roomAddTimer) { clearTimeout(roomAddTimer); roomAddTimer = null; }
+}
+
+async function runRoomAddSearch(q) {
+  const box = $('room-add-song-results');
+  if (!box) return;
+  const seq = ++roomAddSeq;
+  if (!q) { box.innerHTML = roomAddEmpty(ROOM_ADD_IDLE); return; }
+  box.innerHTML = skRows(4);
+  try {
+    const data = await api(`/api/search?q=${encodeURIComponent(q)}&type=song`);
+    // A slower answer for an earlier keystroke must not overwrite a newer one.
+    if (seq !== roomAddSeq || !$('room-add-song-results')) return;
+    const tracks = data?.tracks ?? [];
+    if (!tracks.length) { box.innerHTML = roomAddEmpty(ROOM_ADD_NONE); return; }
+    rememberTracks(tracks);
+    box.innerHTML = `<div class="pick-list room-add-list">${tracks.map(roomAddRowHtml).join('')}</div>`;
+  } catch (err) {
+    if (seq !== roomAddSeq || !$('room-add-song-results')) return;
+    box.innerHTML = roomAddEmpty(err?.status === 429 ? ROOM_ADD_LIMITED : 'Search is unavailable right now. Try again in a moment.');
+  }
+}
+
+/** Search on submit (the button and the keyboard's search key both land here). */
+function submitRoomAddSearch() {
+  const input = $('room-add-song-q');
+  if (!input) return;
+  clearRoomAddTimer();
+  void runRoomAddSearch(input.value.trim());
+}
+
+/**
+ * Add one result to the room. The sheet stays open — the person may want a
+ * second song — and the room's own snapshot repaints the queue underneath.
+ */
+async function addRoomTrack(videoId, btn) {
+  if (!rooms.active || !videoId || !btn || btn.disabled) return;
+  const t = trackIndex.get(videoId) ?? { videoId };
+  if ((state.room?.queue ?? []).some((q) => q.videoId === videoId)) {
+    btn.textContent = 'In queue'; btn.disabled = true; btn.dataset.state = 'queued';
+    return;
+  }
+  btn.disabled = true;
+  btn.dataset.state = 'adding';
+  btn.textContent = 'Adding…';
+  const say = (text) => {
+    const box = $('room-add-song-results');
+    const line = box?.querySelector('.room-add-empty');
+    if (line) line.textContent = text;
+  };
+  try {
+    const snapshot = await rooms.command('queue-add', { track: completeTrack({ ...t, videoId }) });
+    if (!snapshot) {
+      // rooms.command answers null for a room that moved on, ended or refused —
+      // its own handler has already said so; the row must not claim success.
+      btn.dataset.state = '';
+      btn.textContent = 'Add';
+      btn.disabled = false;
+      return;
+    }
+    btn.dataset.state = 'added';
+    btn.textContent = 'Added';
+    btn.setAttribute('aria-label', `Added ${t.title ?? videoId}`);
+  } catch (err) {
+    btn.dataset.state = '';
+    btn.disabled = false;
+    btn.textContent = 'Add';
+    const code = err?.body?.code;
+    if (code === 'IN_QUEUE') { btn.textContent = 'In queue'; btn.disabled = true; say(ROOM_ADD_DUPE); return; }
+    say(code === 'QUEUE_FULL' ? (err?.message || 'This room’s queue is full.') : ROOM_ADD_GENERIC);
+  }
 }
 
 /** The 60-track window `/api/now` stores, so a long station is not truncated. */
@@ -6906,7 +7200,7 @@ function rememberedRoom() {
 
 const queueStreamDevice = freezesWhenHidden(deviceName);
 /** Reported with every diagnostic, so a log line names the build that wrote it. */
-const CLIENT_BUILD = 'queue-stream-14';
+const CLIENT_BUILD = 'queue-stream-15';
 /** How long the stream gets to prove it is playing before the player reverts. */
 const QUEUE_STREAM_HEALTH_MS = 4000;
 
@@ -6921,6 +7215,29 @@ const QUEUE_STREAM_HEALTH_MS = 4000;
  * with playback, so every failure here is swallowed.
  */
 const clientReportAt = new Map();
+/**
+ * The element's own state, attached to every report: the wire log must be able
+ * to tell a frozen page from a wedged one without a remote console (the 77 s
+ * silence of the 2026-11-21 incident was unanswerable without exactly this).
+ */
+function playbackSnapshot() {
+  return {
+    paused: audio.paused,
+    readyState: audio.readyState,
+    networkState: audio.networkState,
+    err: audio.error?.code ?? null,
+    time: +(Number(audio.currentTime) || 0).toFixed(2),
+    srcKind: state.streaming ? 'stream' : (audio.currentSrc ? 'track' : 'none'),
+    vis: document.visibilityState,
+    sessionType: audioSession.type,
+    sessionState: audioSession.state,
+    userPause: Boolean(state.userPause),
+    resumeWanted: Boolean(state.resumeWanted),
+    attempts: state.resumeAttempts ?? 0,
+    fails: state.streamFails ?? 0,
+    switching: Boolean(state.switching),
+  };
+}
 function clientReport(event, detail = {}) {
   // The arming path runs on every track start; repeating the same verdict once
   // a minute is plenty to see what a device is doing, and keeps the log quiet.
@@ -6945,6 +7262,7 @@ function clientReport(event, detail = {}) {
         queue: state.queue.length,
         index: state.index,
         playing: Boolean(state.playing),
+        ...playbackSnapshot(),
         ...detail,
       }),
     }).catch(() => {});
@@ -7040,6 +7358,14 @@ function enterQueueStream() {
   const t = current();
   if (state.streamBlocked) return false;
   if ((state.streamCooldownUntil ?? 0) > Date.now()) return false;
+  // An active interruption (a call, Siri, another app holding the output) is
+  // exactly when a stream play() rejects with AbortError. Entering now would
+  // swap a working per-track source out for a refusal; wait for the session to
+  // come back (audioSession.onResume resumes playback, convergence re-enters).
+  if (audioSession.state === 'interrupted') {
+    clientReport('live-enter', { ok: false, reason: 'interrupted' });
+    return false;
+  }
   if (state.streaming) return true;
   if (!plan) { clientReport('live-enter', { ok: false, reason: 'no-plan' }); return false; }
   if (!t?.videoId) { clientReport('live-enter', { ok: false, reason: 'no-track' }); return false; }
@@ -7076,6 +7402,7 @@ function enterQueueStream() {
   // disagree, so force the pair through before the new source is assigned.
   repairAudioSession({ force: true });
   state.streamSeekNonce = (state.streamSeekNonce ?? 0) + 1;
+  const enteredNonce = state.streamSeekNonce;
   audio.src = streamSrc(plan.token, atMs, state.streamSeekNonce);
   // No pause first: on a locked phone a pause is where iOS takes the audio
   // session away (public/playback.js). This is the same playing → src → play
@@ -7092,6 +7419,21 @@ function enterQueueStream() {
       state.switching = false;
       if (document.visibilityState === 'hidden' && !state.userPause) {
         state.resumeOnVisible = true;
+        state.resumeWanted = true;
+      }
+      // Cool down before the hidden convergence tries the stream again: the
+      // handback below starts per-track playback, whose `playing` would
+      // otherwise re-enter the refusing stream on the very next event.
+      state.streamCooldownUntil = Date.now() + 15_000;
+      // Hand playback back to the per-track player at the position we swapped
+      // away from. Keeping `streaming` armed over a src whose play() was
+      // refused is the wedge: a paused element fires no timeupdate, and a
+      // frozen page runs no watchdog, so nothing would ever try again. The
+      // nonce guard keeps this from killing a NEWER load of the same token
+      // (an in-stream seek supersedes this play with a fresh k).
+      if (state.streaming && state.streaming.token === plan.token
+        && state.streamSeekNonce === enteredNonce) {
+        leaveQueueStream({ offsetMs: state.streamOffsetMs });
       }
       return;
     }
@@ -7102,7 +7444,7 @@ function enterQueueStream() {
       // an element left pointing at an unsupported source is simply silent.
       state.streamFails = (state.streamFails ?? 0) + 1;
       if (state.streamFails >= 2) {
-        state.streamBlocked = true;
+        state.streamBlocked = 'not-supported';
         clientReport('live-blocked', { reason: 'not-supported', fails: state.streamFails });
       } else {
         state.streamCooldownUntil = Date.now() + 15_000;
@@ -7112,7 +7454,11 @@ function enterQueueStream() {
     }
   });
   nowPlaying.sync({ force: true });
-  state.streamFails = 0;
+  // NOT `streamFails = 0` here: zeroing the counter on every entry made the
+  // two-strike cap unreachable (each async failure arrived after the reset),
+  // so a broken stream looped error -> 15 s cooldown -> re-enter forever,
+  // swapping the listener's track out mid-song every cycle. Proven playback
+  // resets it instead (applyStreamPosition).
   clientReport('live-enter', { ok: true, atMs, tracks: plan.tracks.length, src: audio.src.slice(0, 80) });
   // The stream has to *prove* it plays. WebKit can accept a source and then
   // never decode it, and the listener is usually already gone by the time that
@@ -7154,7 +7500,20 @@ function enterQueueStream() {
  */
 function leaveQueueStream({ offsetMs = null } = {}) {
   const live = state.streaming;
-  if (!live) return false;
+  if (!live) {
+    // Bookkeeping can be gone while the element still holds a stream src (a
+    // stop or a rejection path cleared it). Leaving that src assigned is the
+    // wedge: hand back to the per-track player anyway.
+    if (/\/api\/queue-stream\//.test(audio.currentSrc || '') && state.queue[state.index >= 0 ? state.index : 0]) {
+      clientReport('live-leave', { reason: 'orphan-src', offsetMs: state.streamOffsetMs || 0 });
+      playIndex(state.index >= 0 ? state.index : 0, {
+        resumeMs: Math.max(0, Math.round(Number(state.streamOffsetMs) || 0)),
+      });
+      if (state.userPause) { audio.pause(); state.playing = false; }
+      return true;
+    }
+    return false;
+  }
   clearTimeout(state.streamWatch);
   state.streamWatch = null;
   // Clamped by the same wall-clock ceiling as the playhead mapping: leaving on
@@ -7190,6 +7549,11 @@ function leaveQueueStream({ offsetMs = null } = {}) {
   state.sourceStarted = false;
   state.lastTime = 0;
   playIndex(index >= 0 ? index : state.index, { resumeMs });
+  // A deliberate pause survives the handback. A pause that interrupts a pending
+  // play() arrives as an AbortError like any interruption, and every caller
+  // that lands here while the listener has paused must stay paused — resuming
+  // would undo their one deliberate act (the watchdog rule, same reason).
+  if (state.userPause) { audio.pause(); state.playing = false; }
   return true;
 }
 
@@ -7245,7 +7609,13 @@ function applyStreamPosition() {
   // would move `state.index` to a track nobody is hearing and re-arm the plan
   // from there, which is how one bad reading became three.
   if (elapsed === null) return true;
-  if (elapsed > 0.5) state.streamPlayedOnce = true;
+  if (elapsed > 0.5) {
+    state.streamPlayedOnce = true;
+    // Proven playback is the ONLY reset of the failure counter and the stall
+    // mark: a stream that actually played is not the stream that failed.
+    state.streamFails = 0;
+    streamStallSince = 0;
+  }
   const at = locate(live.tracks, live.startMs + Math.round(elapsed * 1000));
   if (!at) return true;
   state.streamDurationMs = Number(live.tracks[at.index]?.durationMs) || 0;
@@ -7327,6 +7697,7 @@ function seekStreamTo(seconds) {
   state.streamOffsetMs = offsetMs;
   state.streamDurationMs = Math.round((Number(t.durationS) || 0) * 1000);
   state.streamPlayedOnce = false;
+  streamStallSince = 0;
   repairAudioSession({ force: true });
   audio.src = streamSrc(live.token, atMs, state.streamSeekNonce);
   audio.play().catch(() => {});
@@ -7358,11 +7729,19 @@ const nowPlaying = createMediaSession({
   warmArtwork: (src) => { const img = new Image(); img.src = src; },
   handlers: {
     play: () => {
-      claimAudioSession();
-      state.userPause = false;
+      userPlayIntent();
+      repairAudioSession({ force: true });
       if (rooms.active) { rooms.command('play'); return; }
       claimSession();
-      audio.play().catch(() => {});
+      const wasPaused = audio.paused;
+      if (state.streaming && (audio.error || streamStallSince)) {
+        // A dead stream src: hand back to per-track rather than play() silence.
+        leaveQueueStream();
+        if (wasPaused) armPlayIntentWatch();
+      } else {
+        audio.play().catch(() => {});
+        if (wasPaused) armPlayIntentWatch();
+      }
     },
     pause: () => {
       // This is a person pressing pause on the lock screen: unlike an
@@ -7397,12 +7776,16 @@ const nowPlaying = createMediaSession({
       state.resumeAttempts = 0;
       state.switching = false;
       state.playing = false;
+      state.playIntentAt = null;
+      clearTimeout(state.playIntentWatch);
       // Deliberately not leaveQueueStream(): that hands playback back to the
       // per-track element at the mapped position, which is a resume, not a stop.
       // Tear the stream bookkeeping down here instead, and restore the loop flag
       // the stream had to clear (enterQueueStream): a per-track source loops.
       clearTimeout(state.streamWatch);
       state.streamWatch = null;
+      const live = state.streaming;
+      const entryOffsetMs = Math.max(0, Math.round(Number(state.streamOffsetMs) || 0));
       state.streaming = null;
       state.streamTrack = null;
       state.streamOffsetMs = 0;
@@ -7412,6 +7795,21 @@ const nowPlaying = createMediaSession({
       audio.pause();
       nowPlaying.stopped();
       updatePlayer();
+      // Re-source to the per-track track (paused). Leaving the dead live-stream
+      // src assigned made the NEXT play a play() on a source that can never
+      // start again — the force-quit wedge. A fresh src loads on demand, and
+      // the mapped playhead is honoured when it does.
+      const t = current();
+      if (t) {
+        let resumeMs = entryOffsetMs;
+        if (live) {
+          const elapsed = streamElapsedSeconds();
+          const mapped = elapsed === null ? null : locate(live.tracks, live.startMs + Math.round(elapsed * 1000));
+          if (mapped) resumeMs = mapped.offsetMs;
+        }
+        state.pendingResumeMs = resumeMs;
+        audio.src = `/api/stream/${t.videoId}`;
+      }
     },
     previoustrack: () => {
       if (rooms.active) {
@@ -7682,6 +8080,11 @@ audio.addEventListener('playing', () => {
   // Claim the session promptly: another device's next save is then refused,
   // and the resumed position is stored before the first five-second tick.
   saveSession({ force: true });
+  // Real playback cancels the unwedge watch armed by a play intent, and clears
+  // any stall mark: a stream that is playing is not stalled.
+  state.playIntentAt = null;
+  clearTimeout(state.playIntentWatch);
+  streamStallSince = 0;
 });
 
 audio.addEventListener('pause', () => {
@@ -7732,7 +8135,7 @@ audio.addEventListener('error', async () => {
     state.streamFails = (state.streamFails ?? 0) + 1;
     if (!audio.error || audio.error.code === 4) {
       if (state.streamFails >= 2) {
-        state.streamBlocked = true;
+        state.streamBlocked = audio.error?.code === 4 ? 'not-supported' : 'fails';
         clientReport('live-blocked', { code: audio.error?.code ?? null, fails: state.streamFails });
       } else {
         state.streamCooldownUntil = Date.now() + 15_000;
@@ -7794,6 +8197,21 @@ audio.addEventListener('error', async () => {
   });
 });
 
+// A live stream that stops delivering bytes fires `waiting`/`stalled`, not
+// `error`: the playlist is still "live", so the media process waits on it
+// forever. Nothing listened for these, so a buffer underrun on a locked phone
+// was invisible to the app. Mark the stall; the single 10 s interval below
+// judges it (while the page is awake) and hands back to the per-track player.
+let streamStallSince = 0;
+function noteStreamStall() {
+  // A paused element is not stalled — and a deliberate pause must never be
+  // "recovered" by the stall fallback below (the watchdog rule, same reason).
+  if (!state.streaming || audio.paused || state.userPause) return;
+  if (!streamStallSince) streamStallSince = Date.now();
+}
+audio.addEventListener('waiting', noteStreamStall);
+audio.addEventListener('stalled', noteStreamStall);
+
 document.addEventListener('visibilitychange', () => {
   // Locking the phone is the moment the audio session can be lost with nothing
   // to report it, so repair the category on the way out and on the way back in
@@ -7826,6 +8244,10 @@ document.addEventListener('visibilitychange', () => {
   // back to the real player at wherever the music actually got to before doing
   // anything else, so the UI, the lock screen and the session save all agree.
   leaveQueueStream();
+  // Arm a plan for the queue as it is NOW, even paused: the next lock must find
+  // a plan without waiting for a `playing` that a wedged player never fires
+  // (the next-day `no-plan` dead end in the 2026-11-21 incident log).
+  if (current()) void armQueueStream();
   // Coming back to an idle app is the natural moment to notice that the phone
   // kept playing: adopt its newer session instead of offering a stale position.
   if (audio.paused && !state.playing) refreshSessionFromServer();
@@ -7897,7 +8319,7 @@ function resumeAfterInterruption() {
 // restore from the back/forward cache, which fires no `visibilitychange` — and
 // a page that comes back from there while the queue stream was playing has to
 // return to the per-track player just as a visible page does.
-addEventListener('pageshow', () => { repairAudioSession(); leaveQueueStream(); });
+addEventListener('pageshow', () => { repairAudioSession(); leaveQueueStream(); resumeIfInterrupted(); });
 // `resume` is the page lifecycle event: a suspended page coming back to life.
 // The category needs re-sending (a fresh process chain is behind the same DOM),
 // and so does the playback state — a page suspended mid-interruption wakes with
@@ -7914,6 +8336,33 @@ audioSession.onResume(() => {
   if (document.visibilityState === 'visible') return;
   resumeIfInterrupted();
 });
+
+/**
+ * The stream-health half of the one interval below: a stall that outlives its
+ * buffer is a dead stream (hand back to per-track, counted like any failure so
+ * repeat stalls latch the cap), and a hidden streaming page says "awake" once a
+ * minute — the heartbeat whose ABSENCE tells a frozen page from a stuck one.
+ * A deliberate pause is never a stall to recover from (userPause wins).
+ */
+function watchStreamHealth() {
+  if (state.streaming && !state.userPause && !audio.paused
+    && streamStallSince && Date.now() - streamStallSince > 8_000) {
+    streamStallSince = 0;
+    state.streamFails = (state.streamFails ?? 0) + 1;
+    if (state.streamFails >= 2) {
+      state.streamBlocked = 'fails';
+      clientReport('live-blocked', { reason: 'stalled', fails: state.streamFails });
+    } else {
+      state.streamCooldownUntil = Date.now() + 15_000;
+    }
+    clientReport('live-stalled', { readyState: audio.readyState, time: Number(audio.currentTime) || 0 });
+    state.queuePlan = null;
+    leaveQueueStream();
+  }
+  if (document.visibilityState === 'hidden' && state.streaming) {
+    clientReport('live-watch', { mode: 'stream' });
+  }
+}
 
 /**
  * The last-resort net: notice on our own that we should be playing and are not.
@@ -7940,6 +8389,7 @@ audioSession.onResume(() => {
  * is not firing — make this one smarter instead.
  */
 setInterval(() => {
+  watchStreamHealth();
   if (document.visibilityState !== 'hidden') return;
   resumeIfInterrupted();
 }, 10_000);
@@ -8327,8 +8777,8 @@ async function queueAdd(videoId) {
   if (rooms.active) {
     const shared = state.room?.queue ?? [];
     if (shared.some((q) => q.videoId === videoId)) { notify('Already in the queue', 'info'); return; }
-    await rooms.command('queue-add', { track: { ...t, videoId } });
-    notify('Added to the shared queue', 'info');
+    const snapshot = await rooms.command('queue-add', { track: { ...t, videoId } });
+    if (snapshot) notify('Added to the shared queue', 'info');
     return;
   }
   if (state.queue.some((q) => q.videoId === videoId)) { notify('Already in the queue', 'info'); return; }
@@ -8717,6 +9167,9 @@ async function bootOnce() {
       // track in the restored queue too rather than only the first.
       warmNext();
       maybeExtendStation();
+      // A restored session arms its plan NOW, paused: the screen may lock
+      // before the first play, and arming does not require playback.
+      void armQueueStream();
     }
   }
 

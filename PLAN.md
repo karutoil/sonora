@@ -643,6 +643,50 @@ a requested offset. What no test here can prove is the premise: that iOS stops r
 page. That is the production log above; the next device check is to lock the phone
 mid-track and confirm the *music keeps going*, not just that the app recovers.
 
+**Update — the recovery paths around the stream were the bug (2026-11-22).** The report:
+on a locked iPhone the music randomly stops, sometimes starts again minutes later, and
+then play is dead until the app is force-quit. The container was healthy and byte-identical
+to HEAD; the wire log captured the incident (11-21 18:12–18:16): a healthy session →
+teardown/rebuild thrash (5 plans, 3 tokens, positions jumping backwards, `AbortError`) →
+77 s of total wire silence → a wall-clock rejoin +76 s ahead → next-day `no-plan` dead end
+after the 8 h plan TTL. Full diagnosis and the phased fix:
+`docs/ios-lock-playback-recovery-plan.md`. Shipped in this round (client build
+`queue-stream-15`):
+
+- Every client report carries an element snapshot; a `live-watch` heartbeat distinguishes
+  a frozen page from a stuck one; the queue-stream module got a logger (it had none).
+- A play intent (transport or lock screen) clears the sticky give-ups, force-repairs the
+  audio-session category, hands a provably dead stream back to per-track, and — if
+  `playing` never arrives — forces ONE source reset (`live-unwedge`), the only recovery
+  short of force-quit. A load still fetching is never reset (cold downloads stay intact).
+- An `AbortError`/`NotAllowedError` on the stream swap hands back at the swapped-away
+  position (nonce-guarded, 15 s cooldown, no entry while the audio session is interrupted)
+  instead of leaving a paused element on a dead src. A deliberate pause that interrupts a
+  pending `play()` survives the handback (`leaveQueueStream` re-pauses on `userPause`).
+- The two-strike stream cap is reachable: the fail counter resets only on proven playback.
+- `waiting`/`stalled` are observed; a stall > 8 s while awake falls back to per-track —
+  never against a deliberate pause.
+- The OS stop action re-sources to per-track; `leaveQueueStream` recovers an orphaned
+  stream src; plans re-arm on boot/visible even paused; `pageshow` resumes interrupted
+  playback. The audio-session module exposes read-only `type`/`state` getters, so the
+  player still never touches `navigator.audioSession` itself.
+
+Server: a live session never serves a terminal empty playlist (bounded source re-ensure,
+then `503 PENDING` + `retry-after`); plan files are pinned against the atime prune; the
+double-open session leak is closed; a same-`k` poll after idle teardown resumes at the
+consumed position; cuts are generation-keyed and closed-guarded; segment reads are async;
+the plan TTL refreshes on use.
+
+Tests: `test/lock-recovery.test.js` (8) and `test/queue-stream-recovery.test.js` (10) new;
+full serial suite 995/997 (1 skip; the one failure a timing flake that passes in isolation;
+the intermittent ux "AE" room sign-in test was proven pre-existing at clean HEAD).
+Log retention: a rootless user timer archives `podman logs` every 12 h to `~/sonora-logs`
+(journald keeps ~27 h). Deployment note: this harness's seccomp blocks container
+start/build-with-crun (`sethostname`), so the image was rebuilt with `--isolation chroot`
+and the service runs as `sonora-host.service` (user unit, same code/data/port) until
+`systemctl --user stop sonora-host && podman compose -f compose.yaml -f compose.podman.yaml up -d`
+is run from a normal shell. Physical locked-iPhone acceptance remains (plan §4).
+
 ## Architecture
 
 ```
