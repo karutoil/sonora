@@ -3559,14 +3559,19 @@ form.shake{animation:shake 240ms var(--ease-out) both}
   .field select,
   .admin-form input,
   .admin-form select,
-  .admin-search input{font-size:15px}
-  .yt-textarea{font-size:12.5px}
+  .admin-search input{font-size:16px}
+  /* 16px is iOS's zoom threshold: anything smaller zooms the page on focus. */
+  .yt-textarea{font-size:16px}
+  /* Native chrome: a long-press on a cover or tab must not start a text
+     selection or the iOS image preview. Lyrics and inputs stay selectable. */
+  .mobile-nav, .player, .music-card, .track-row, .now-content img{
+    -webkit-user-select:none;user-select:none;-webkit-touch-callout:none}
   .form-sheet{padding:26px}
   .now-modal.form-sheet{align-self:center;width:min(470px,100%);padding:26px;border-bottom:1px solid var(--line-2);border-radius:var(--r-lg)}
   .now-modal.form-sheet .modal-close{top:14px;right:14px}
   .form-body input,
   .form-body select,
-  .form-body textarea{font-size:15px}
+  .form-body textarea{font-size:16px}
   .sk-cover.xl{width:160px;height:160px;border-radius:var(--r-sm)}
   .search-clear{width:36px;height:36px}
 
@@ -4109,3 +4114,18 @@ form.shake{animation:shake 240ms var(--ease-out) both}
   line-height:1.5;
   max-width:30ch
 }
+
+/* Native-style page entrance on route change (applyRoute adds the class). */
+@keyframes route-enter{from{opacity:0;transform:translateY(8px)}to{opacity:1;transform:none}}
+.route-enter{animation:route-enter .22s cubic-bezier(.2,.9,.3,1) both}
+@media (prefers-reduced-motion: reduce){.route-enter{animation:none}}
+
+/* Pull-to-refresh indicator (bindPullToRefresh in app.js). */
+#main-scroll{position:relative}
+.ptr-indicator{position:absolute;left:50%;top:calc(var(--sat,0px) - 28px);width:26px;height:26px;margin:0;
+  border-radius:50%;border:2.5px solid var(--line-2,rgba(255,255,255,.18));border-top-color:var(--accent,#ff997b);
+  opacity:0;transform:translate(-50%,0);pointer-events:none;z-index:5;transition:opacity .15s}
+.ptr-indicator.armed{border-color:var(--accent,#ff997b);border-top-color:transparent}
+.ptr-indicator.spinning{opacity:1;animation:ptr-spin .7s linear infinite}
+@keyframes ptr-spin{to{transform:translate(-50%,40px) rotate(360deg)}}
+@media (prefers-reduced-motion: reduce){.ptr-indicator.spinning{animation:none}}

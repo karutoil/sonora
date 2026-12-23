@@ -435,6 +435,21 @@ const SCHEMA_SQL = `
     initialized_at TEXT NOT NULL
   );
 
+  -- OpenSubsonic state with no other home (src/subsonic.js): starred albums,
+  -- ratings, bookmarks, album play history and API-key hashes. One row per
+  -- (user, kind, item); value is JSON. Deleting the account cascades.
+  CREATE TABLE IF NOT EXISTS subsonic_items (
+    user_id    INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    kind       TEXT NOT NULL,
+    item_id    TEXT NOT NULL,
+    value      TEXT NOT NULL DEFAULT 'null',
+    count      INTEGER NOT NULL DEFAULT 1,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    PRIMARY KEY (user_id, kind, item_id)
+  );
+  CREATE INDEX IF NOT EXISTS subsonic_items_key ON subsonic_items(kind, item_id);
+
   -- The bell panel. One row per thing worth telling one user about. The dedupe
   -- key plus the unique index is what makes a poll idempotent: however often the
   -- sweep runs, or however many devices ask it to check, the same release can

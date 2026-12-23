@@ -386,7 +386,9 @@ test('the lock screen gets artwork, metadata, a seek bar and track buttons', asy
   assert.ok(meta, 'nothing was ever published to the OS: there is no lock-screen entry at all');
   assert.equal(meta.title, TRACKS[0].title);
   assert.equal(meta.artist, TRACKS[0].channel);
-  assert.equal(meta.album, 'sonora');
+  // The track's own album, or blank: a fixed brand string showed on the lock
+  // screen and in CarPlay as a fake album name.
+  assert.equal(meta.album, TRACKS[0].album || '');
 
   // Artwork must be absolute and same-origin, or the notification drops it
   // silently (iOS renders nothing; Android shows a grey square).

@@ -309,6 +309,7 @@ export async function planQueueStream({ userId, videoIds }) {
   plans.set(token, {
     userId, tracks, at: Date.now(), lastConsumedMs: 0, lastK: null,
   });
+  schedulePersist();
   return { token, tracks };
 }
 
@@ -326,10 +327,14 @@ export function getPlan(token, userId) {
   if (!plan) return null;
   if (Date.now() - plan.at > PLAN_TTL_MS) {
     plans.delete(token);
+    schedulePersist();
     return null;
   }
   if (plan.userId !== userId) return null;
   plan.at = Date.now();
+  // The refreshed clock is persisted state too: a plan kept alive by polls
+  // must not look expired to the loader after a restart.
+  schedulePersist();
   return plan;
 }
 
@@ -343,11 +348,13 @@ export function getPlan(token, userId) {
  * tokens no open session depends on are ever evicted.
  */
 function prunePlans(now = Date.now()) {
+  let removed = 0;
   /** userId -> tokens, oldest first (Map iteration is insertion order). */
   const byUser = new Map();
   for (const [token, plan] of plans) {
     if (now - plan.at > PLAN_TTL_MS && !sessions.has(token)) {
       plans.delete(token);
+      removed += 1;
       continue;
     }
     const list = byUser.get(plan.userId);
@@ -361,14 +368,185 @@ function prunePlans(now = Date.now()) {
       if (excess <= 0) break;
       if (sessions.has(token)) continue;
       plans.delete(token);
+      removed += 1;
       excess -= 1;
     }
   }
-  if (plans.size <= MAX_PLANS) return;
-  for (const [token] of plans) {
-    if (plans.size <= MAX_PLANS) break;
-    if (sessions.has(token)) continue;
-    plans.delete(token);
+  if (plans.size > MAX_PLANS) {
+    for (const [token] of plans) {
+      if (plans.size <= MAX_PLANS) break;
+      if (sessions.has(token)) continue;
+      plans.delete(token);
+      removed += 1;
+    }
+  }
+  // The file must mirror the map: a plan pruned here would otherwise be
+  // resurrected by the next boot's load.
+  if (removed) schedulePersist();
+}
+
+// ── plan persistence ────────────────────────────────────────────────────
+// Plans used to live only in this process's memory, so a container restart
+// wiped the plan a locked phone was streaming from: the page is frozen while
+// locked and cannot re-plan, every later playlist poll got 404 NO_PLAN, and
+// iOS went silent until the user unlocked the phone. The plan map is therefore
+// mirrored to `queue-plans.json` next to the DB — only what getPlan,
+// resumeAnchor and the playlist route read (token, userId, tracks, at,
+// lastConsumedMs, lastK); never sessions, segment files or temp dirs.
+//
+// Persistence is ARMED by initQueueStreamPlans, which the server awaits at boot
+// (the same seam pattern as setQueueStreamLogger). Code that drives this module
+// directly without calling it never touches the filesystem.
+//
+// Writes are debounced (at most one per PERSIST_DEBOUNCE_MS, coalescing every
+// mutation in the window) and atomic (a complete tmp file renamed over the
+// target, so a crash mid-write leaves the previous file intact). A write
+// failure is logged and never thrown into a request; the dirty flag stays set
+// so the next mutation or the shutdown flush retries.
+
+/** The plan file's name, in the DB's directory (config.dbPath). */
+const PLANS_FILE_NAME = 'queue-plans.json';
+/** Coalesce window for plan-file writes. */
+const PERSIST_DEBOUNCE_MS = 2_000;
+/** Set by initQueueStreamPlans; while null, no plan-file I/O happens at all. */
+let plansFile = null;
+let persistTimer = null;
+let persistDirty = false;
+let flushSeq = 0;
+
+/** Mark the plan map changed and schedule a coalesced write. */
+function schedulePersist() {
+  if (!plansFile) return;
+  persistDirty = true;
+  if (persistTimer) return;
+  persistTimer = setTimeout(() => {
+    persistTimer = null;
+    void flushPlansNow();
+  }, PERSIST_DEBOUNCE_MS);
+  persistTimer.unref?.();
+}
+
+/**
+ * Write the whole plan map to disk, atomically. Never throws: a failure is
+ * logged and leaves the dirty flag set so a later trigger retries.
+ */
+async function flushPlansNow() {
+  if (!plansFile || !persistDirty) return;
+  persistDirty = false;
+  const entries = [];
+  for (const [token, plan] of plans) {
+    entries.push({
+      token,
+      userId: plan.userId,
+      tracks: plan.tracks.map((t) => ({ videoId: t.videoId, durationMs: t.durationMs })),
+      at: plan.at,
+      lastConsumedMs: plan.lastConsumedMs,
+      lastK: plan.lastK,
+    });
+  }
+  // The tmp name is unique per flush, so two overlapping flushes cannot
+  // interleave on one name; the rename is what makes the file appear complete
+  // or not at all.
+  flushSeq += 1;
+  const tmp = `${plansFile}.${process.pid}.${flushSeq}.tmp`;
+  try {
+    await fsp.mkdir(path.dirname(plansFile), { recursive: true });
+    await fsp.writeFile(tmp, `${JSON.stringify({ version: 1, plans: entries })}\n`, { mode: 0o600 });
+    await fsp.rename(tmp, plansFile);
+  } catch (err) {
+    persistDirty = true;
+    emit('warn', { err: err?.message ?? String(err), file: plansFile }, 'queue-stream plan persist failed');
+    await fsp.rm(tmp, { force: true }).catch(() => {});
+  }
+}
+
+/**
+ * Validate one entry from the plan file, returning `{ token, plan }` or null.
+ * Anything malformed is dropped, not trusted: the file is only ever written by
+ * this module, but a hand-edited or damaged one must not put a foreign plan
+ * into the map.
+ */
+function planEntryFromDisk(entry) {
+  if (!entry || typeof entry !== 'object') return null;
+  if (typeof entry.token !== 'string' || !entry.token) return null;
+  if (typeof entry.userId !== 'number' && typeof entry.userId !== 'string') return null;
+  if (!Number.isFinite(entry.at)) return null;
+  if (!Array.isArray(entry.tracks) || entry.tracks.length === 0 || entry.tracks.length > MAX_TRACKS) return null;
+  const tracks = [];
+  for (const t of entry.tracks) {
+    if (!t || typeof t !== 'object') return null;
+    if (typeof t.videoId !== 'string' || !VIDEO_ID.test(t.videoId)) return null;
+    const durationMs = Number(t.durationMs);
+    if (!Number.isFinite(durationMs) || durationMs <= 0) return null;
+    tracks.push({ videoId: t.videoId, durationMs });
+  }
+  const lastConsumedMs = Number(entry.lastConsumedMs);
+  return {
+    token: entry.token,
+    plan: {
+      userId: entry.userId,
+      tracks,
+      at: entry.at,
+      lastConsumedMs: Number.isFinite(lastConsumedMs) && lastConsumedMs > 0 ? lastConsumedMs : 0,
+      lastK: entry.lastK == null ? null : String(entry.lastK),
+    },
+  };
+}
+
+/**
+ * Boot seam: arm persistence and load the plans a previous process saved.
+ *
+ * The server awaits this once at startup, before it listens (see
+ * src/server.js), so the first playlist poll after a restart already finds its
+ * plan. A missing file means "no plans"; an unreadable or corrupt one is
+ * logged and also means "no plans" — never a failed boot. Entries past
+ * PLAN_TTL_MS and malformed ones are dropped, and the loaded set goes through
+ * prunePlans so MAX_PLANS / MAX_PLANS_PER_USER hold exactly as they do live.
+ * On a repeated call, plans already in memory win over the file.
+ */
+export async function initQueueStreamPlans() {
+  const dbPath = config?.dbPath;
+  // Only a plain file path has a directory to put the plan file in; an
+  // in-memory or URI database has no meaningful neighbour.
+  if (typeof dbPath !== 'string' || !dbPath || dbPath === ':memory:' || dbPath.startsWith('file:')) {
+    emit('info', {}, 'queue-stream plan persistence disabled (no file-backed DB)');
+    return;
+  }
+  plansFile = path.join(path.dirname(dbPath), PLANS_FILE_NAME);
+  let raw;
+  try {
+    raw = await fsp.readFile(plansFile, 'utf8');
+  } catch (err) {
+    if (err?.code !== 'ENOENT') {
+      emit('warn', { err: err?.message ?? String(err), file: plansFile },
+        'queue-stream plan file unreadable; starting with no plans');
+    }
+    return;
+  }
+  let data;
+  try {
+    data = JSON.parse(raw);
+  } catch (err) {
+    emit('warn', { err: err?.message ?? String(err), file: plansFile },
+      'queue-stream plan file corrupt; starting with no plans');
+    return;
+  }
+  const entries = Array.isArray(data) ? data : (Array.isArray(data?.plans) ? data.plans : []);
+  const now = Date.now();
+  let loaded = 0;
+  let dropped = 0;
+  for (const entry of entries) {
+    const record = planEntryFromDisk(entry);
+    if (!record) { dropped += 1; continue; }
+    if (now - record.plan.at > PLAN_TTL_MS) { dropped += 1; continue; }
+    if (plans.has(record.token)) continue;
+    plans.set(record.token, record.plan);
+    loaded += 1;
+  }
+  // The same ceilings prunePlans applies live, applied to what the file held.
+  prunePlans(now);
+  if (loaded || dropped) {
+    emit('info', { loaded, dropped, file: plansFile }, 'queue-stream plans loaded');
   }
 }
 
@@ -948,13 +1126,19 @@ export function closeSession(token, userId = null, reason = 'request') {
 }
 
 /**
- * The listener's position in the plan timeline.
+ * The listener's estimated position in the plan timeline.
  *
  * Between segment fetches the playhead moves in real time (that is what
- * playing is), so the clock advances by the elapsed gap — but only while the
- * client is actually consuming. A gap longer than a few segments means the
+ * playing is), so the estimate advances by the elapsed gap — but only while
+ * the client is actually consuming. A gap longer than a few segments means the
  * page is suspended or the listener paused, and the playhead is frozen: the
  * window must stay where it was, or resuming would find its segments gone.
+ *
+ * The gap is only *projected* here; noteSegmentFetch *commits* it, folding
+ * the same gap into `nowMs` on the next fetch and resetting `lastSegAt`. Both
+ * functions apply the same four-segment threshold, so a gap is counted exactly
+ * once and a suspended client freezes identically whether the estimate or a
+ * fetch is what observes it.
  */
 export function sessionNow(session) {
   const gap = Date.now() - session.lastSegAt;
@@ -963,16 +1147,44 @@ export function sessionNow(session) {
 }
 
 /**
- * Record that the client consumed a segment: its start is the playhead.
- * Forward-only — a backward fetch is a revalidation or the refetch after a
+ * Record that the client fetched a segment, and move the session clock.
+ *
+ * The clock estimates the listener's *playhead*, and a fetch is the buffer
+ * edge, not the playhead: the client fetches every segment the playlist lists
+ * (up to LEAD_MS ahead of the clock, see windowSeqs), so setting the clock to
+ * the fetched segment's start ran the window away from the listener at ~3.5x
+ * real time — production fetched 564 s of audio in 190 s, filled the buffer,
+ * and then stalled with nothing left to fetch. Instead:
+ *
+ *   1. The clock advances by elapsed wall time. While the client consumes,
+ *      the playhead moves in real time whether or not it fetched in between,
+ *      so each fetch folds the gap since the previous one into `nowMs`. The
+ *      fold uses the same threshold as sessionNow: a gap of four segments or
+ *      more means the client is suspended or paused, and the clock stays
+ *      frozen exactly as it does between fetches — folding the whole gap
+ *      would teleport the window ahead of a listener who never moved.
+ *   2. A fetch may never push the clock to the buffer edge. It moves the
+ *      clock forward only when the fetched segment starts more than LEAD_MS
+ *      ahead of it — the client is genuinely further along than we think (a
+ *      seek the re-anchor did not see, a resume after a freeze) — and then
+ *      only to one lead behind that segment, so the clock stays behind the
+ *      buffer edge by construction. (It can still run ahead of the true
+ *      playhead by any pause shorter than four segments, which the fold
+ *      counts as listening; that offset is bounded per pause, unlike the
+ *      buffer-edge runaway this replaced.)
+ *
+ * Forward-only: a backward fetch is a revalidation or the refetch after a
  * backward seek, and the seek itself has already moved the clock through
  * `maybeReposition`; letting the refetch drag it back would undo the seek.
  */
 export function noteSegmentFetch(session, seq) {
   const meta = session.segMeta.get(seq);
   if (!meta) return;
-  if (meta.startMs >= session.nowMs - 500) session.nowMs = meta.startMs;
-  session.lastSegAt = Date.now();
+  const at = Date.now();
+  const gap = session.lastSegAt ? at - session.lastSegAt : 0;
+  if (gap > 0 && gap < 4 * SEGMENT_MS) session.nowMs += gap;
+  if (meta.startMs - LEAD_MS > session.nowMs) session.nowMs = meta.startMs - LEAD_MS;
+  session.lastSegAt = at;
   // Remember the position on the plan too: the session dies after two quiet
   // minutes, the plan does not, and this is what lets the poll that follows a
   // teardown resume where the listener was (see resumeAnchor).
@@ -989,8 +1201,10 @@ function rememberConsumed(session) {
   if (!session.token) return;
   const plan = plans.get(session.token);
   if (!plan) return;
+  if (plan.lastConsumedMs === session.nowMs && plan.lastK === session.lastK) return;
   plan.lastConsumedMs = session.nowMs;
   plan.lastK = session.lastK;
+  schedulePersist();
 }
 
 /**
@@ -1131,9 +1345,14 @@ let sweeper = setInterval(() => {
       closeSession(token, null, 'idle');
     } else evictSegments(session);
   }
+  let expiredPlans = 0;
   for (const [token, plan] of plans) {
-    if (now - plan.at > PLAN_TTL_MS && !sessions.has(token)) plans.delete(token);
+    if (now - plan.at > PLAN_TTL_MS && !sessions.has(token)) {
+      plans.delete(token);
+      expiredPlans += 1;
+    }
   }
+  if (expiredPlans) schedulePersist();
 }, 30_000);
 sweeper.unref?.();
 
@@ -1163,7 +1382,18 @@ export async function closeQueueStreams() {
     await session.cleanup().catch(() => {});
   }
   sessions.clear();
+  // Flush the plans before the map is cleared: this is the exit path, and the
+  // whole point of the file is that the NEXT process finds them. Awaited, and
+  // flushPlansNow never throws — a failed write is logged inside it.
+  if (persistTimer) {
+    clearTimeout(persistTimer);
+    persistTimer = null;
+  }
+  await flushPlansNow();
   plans.clear();
+  // Disarm: a module reused after shutdown (a test process) must not write.
+  plansFile = null;
+  persistDirty = false;
   let names = [];
   try {
     names = await fsp.readdir(os.tmpdir());
@@ -1179,6 +1409,7 @@ export async function closeQueueStreams() {
 export function forgetPlans() {
   for (const token of [...sessions.keys()]) closeSession(token, null, 'forget');
   plans.clear();
+  schedulePersist();
 }
 
 /**

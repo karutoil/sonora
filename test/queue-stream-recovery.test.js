@@ -330,9 +330,13 @@ test('a poll after the idle teardown resumes where the listener was', async (t) 
   const { token } = await (await plan(['qqq00000005', 'qqq00000006'])).json();
   const url = (q) => `${server.base}/api/queue-stream/${token}/live.m3u8${q}`;
 
-  // Open at the load position 0 with k=1 and consume the window: segment
-  // fetches are the only position signal a locked phone sends.
-  const first = await (await fetch(url('?at=0&k=1'), { headers: { cookie } })).text();
+  // Load at 12 s with k=1 and consume the window. The load position is where
+  // the listener is; the segments fetched after it are the *buffer*, not the
+  // playhead (fetching 18 s of lead in a few hundred ms does not mean 18 s were
+  // heard — conflating the two ran the server window away at ~3.5x real time,
+  // see noteSegmentFetch).
+  const LOAD_AT_MS = 12_000;
+  const first = await (await fetch(url(`?at=${LOAD_AT_MS}&k=1`), { headers: { cookie } })).text();
   const listed = segsOf(first);
   assert.ok(listed.length >= 3, `a live playlist needs three segments: ${first}`);
   for (const seq of listed) {
@@ -340,8 +344,11 @@ test('a poll after the idle teardown resumes where the listener was', async (t) 
     assert.equal(res.status, 200);
     await res.arrayBuffer();
   }
-  const played = listed[listed.length - 1];
-  assert.ok(played >= 1, 'the listener really moved forward');
+  const played = Math.floor(LOAD_AT_MS / 6000);
+  // Under a real-time clock the playhead here *is* the load position, so this
+  // guards against a rewind to the query's `at=0`, not against the old
+  // buffer-edge runaway (test/queue-stream-clock.test.js covers that).
+  assert.ok(played >= 1, 'the load position is past the start of the plan');
 
   // The teardown a locked phone hits when it stays quiet past SESSION_IDLE_MS:
   // the session goes, the plan (and its remembered position) stays.

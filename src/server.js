@@ -71,6 +71,7 @@ import {
 } from './queue-stream.js';
 // The module namespace, for the optional bulk cleanup at shutdown (see close()).
 import * as queueStream from './queue-stream.js';
+import { registerSubsonic, redactSubsonicUrl } from './subsonic.js';
 import {
   parseNetscape, parseAny, inspectJar, saveJar, clearJar, restoreJar, jarStatus,
   activeCookiesPath,
@@ -323,7 +324,22 @@ await restoreJar();
 const app = Fastify({
   // Validated at boot (config.logLevel), so a typo names SONORA_LOG_LEVEL instead
   // of surfacing as a pino constructor error — or a logger that drops every line.
-  logger: { level: config.logLevel },
+  logger: {
+    level: config.logLevel,
+    // Subsonic clients put credentials in the query string (u/p/t/s); never
+    // let them reach the request log.
+    serializers: {
+      req(req) {
+        return {
+          method: req.method,
+          url: redactSubsonicUrl(req.url),
+          host: req.host,
+          remoteAddress: req.ip,
+          remotePort: req.socket?.remotePort,
+        };
+      },
+    },
+  },
   trustProxy: config.trustProxy,
   bodyLimit: 64 * 1024,
 });
@@ -334,6 +350,11 @@ const app = Fastify({
 // in the log — which is how the 2026-11-22 incident had to be reconstructed from
 // client reports alone (docs/ios-lock-playback-recovery-plan.md §0.3).
 queueStream.setQueueStreamLogger(app.log);
+// Plans must survive a restart: a locked phone cannot re-plan (its page is
+// frozen), so the playlist poll that follows a container restart has to find
+// the plan the previous process persisted. Loaded here, before the first
+// request can be served (see src/queue-stream.js).
+await queueStream.initQueueStreamPlans?.();
 
 await app.register(fastifyCookie);
 // Generous: a single track costs several ranged requests, and one phone
@@ -3407,20 +3428,25 @@ const CHUNK_BYTES = 1024 * 1024;
  * first request looks like, and every client of this proxy is a media element
  * (a 200 there would make it download a whole track to play the first second).
  */
-function parseRange(header, total) {
+function parseRange(header, total, { standard = false } = {}) {
+  // `standard` is plain RFC 9110 semantics for native players and download
+  // managers (the Subsonic API): no header is the whole file with a 200, and a
+  // range is not clamped to a chunk. A clamped 206 there made an offline
+  // download save the first megabyte of a track as if it were all of it.
+  const cap = standard ? Infinity : CHUNK_BYTES;
   // A zero-byte file has no satisfiable byte range at all.
   if (!(total > 0)) return null;
   const raw = typeof header === 'string' ? header.trim() : '';
   const m = /^bytes=(\d*)-(\d*)$/.exec(raw);
   if (!m) {
-    if (raw) return 'full';
+    if (raw || standard) return 'full';
     return { start: 0, end: Math.min(total - 1, CHUNK_BYTES - 1) };
   }
   const [, rawStart, rawEnd] = m;
 
   // suffix form: bytes=-N  (last N bytes)
   if (rawStart === '' && rawEnd !== '') {
-    const n = Math.min(Number(rawEnd), CHUNK_BYTES);
+    const n = Math.min(Number(rawEnd), cap);
     // bytes=-0 asks for the last zero bytes, which is not a range. Computing it
     // used to yield start === total, and fs.createReadStream then threw
     // ERR_OUT_OF_RANGE *after* the 206 headers were on the wire.
@@ -3437,7 +3463,7 @@ function parseRange(header, total) {
   // had been flushed: a 500 carrying `content-range: bytes 100-50/…`.
   if (wanted < start) return null;
 
-  const end = Math.min(wanted, start + CHUNK_BYTES - 1, total - 1);
+  const end = Math.min(wanted, start + cap - 1, total - 1);
   return { start, end };
 }
 
@@ -3553,7 +3579,21 @@ app.route({
         return reply.code(401).send({ error: 'Not signed in.' });
       }
     }
+    return serveAudio(req, reply, videoId);
+  },
+});
 
+/**
+ * Serve one track's audio to an already-authorised caller.
+ *
+ * Shared by `/api/stream/:videoId` (cookie or room-guest auth) and the
+ * OpenSubsonic `stream`/`download` endpoints (src/subsonic.js), so both get the
+ * same cache, download budget, abort, range and error handling. The caller owns
+ * authentication; this owns everything after it. `req.user` decides whose
+ * download budget a cold fetch is charged to.
+ */
+async function serveAudio(req, reply, videoId, { standardRanges = false } = {}) {
+  {
     // Serve from cache; on a miss the first request waits for the download.
     // HEAD is the player's prefetch signal, so it must not trigger one.
     let meta;
@@ -3636,7 +3676,7 @@ app.route({
       }
     }
 
-    const range = parseRange(req.headers.range, meta.size);
+    const range = parseRange(req.headers.range, meta.size, { standard: standardRanges });
     if (range === 'full') {
       // The Range header was unusable, so it is ignored rather than guessed at:
       // 200 and the whole file, with the real length. A truncated 206 here made a
@@ -3671,8 +3711,8 @@ app.route({
     // reply.send() of a Readable goes through stream.pipeline, so a cancelled
     // request destroys this stream (and closes its fd) rather than leaking it.
     return reply.send(fs.createReadStream(meta.file, { start: range.start, end: range.end }));
-  },
-});
+  }
+}
 
 // The audio proxy is a GET and nothing else. This is not a route that "handles"
 // DELETE — it answers it, so the method is refused instead of 404'd (a client
@@ -6676,6 +6716,57 @@ app.get('/oembed.json', {
       thumbnail_width: 1280,
       thumbnail_height: 720,
     });
+});
+
+// ── OpenSubsonic ────────────────────────────────────────────────────────
+// Native players (Amperfy, substreamer, …) talk to /rest; see src/subsonic.js.
+registerSubsonic(app, {
+  serveAudio,
+  proxyImage,
+  imgUpstream: IMG_UPSTREAM,
+  imageHostAllowed,
+  searchGroup,
+  searchLimits: SEARCH_LIMITS,
+  loginLockedFor,
+  noteLoginFailure,
+  clearLoginFailures,
+  requireUser,
+  invalidateStation,
+  likePresent: (userId, videoId) => SQL.likePresent.get(userId, videoId),
+  // The same builder as /api/station and /api/station/next.
+  stationTracks: async (userId, { cursor = 0, first = false } = {}) => {
+    const page = await stationPage(userId, {
+      cursor, limit: first ? STATION_LIMIT : EXTEND_LIMIT, includeSeeds: first,
+    });
+    return page.tracks ?? [];
+  },
+  stationEpoch,
+  stationName,
+  // Same budget and dedup as POST /api/warm: a cache hit is free, a cold id
+  // costs one prefetch from the account's per-minute allowance.
+  warmTrack: async (userId, videoId) => {
+    if (!VIDEO_ID.test(videoId) || await cachedAudio(videoId)) return;
+    if (!warmBudgetOk(userId)) return;
+    const ac = new AbortController();
+    const job = trackDetached(`subsonic prefetch ${videoId}`,
+      () => ensureAudio(videoId, { signal: ac.signal }), { cancel: () => ac.abort() });
+    job?.promise.catch(() => {});
+  },
+  searchBudgetOk: (userId, q) => searchQueryAllowed(userId, q).allowed,
+  stationBudgetOk: (userId) => stationNextBudgetOk(userId),
+  getPlayerState: (userId) => {
+    const row = SQL.playerState.get(userId);
+    if (!row) return null;
+    try {
+      const saved = JSON.parse(row.state);
+      return { ...saved, updatedAt: Date.parse(row.updated_at) || saved.updatedAt || 0 };
+    } catch {
+      return null;
+    }
+  },
+  savePlayerState: (userId, state, at) => {
+    SQL.savePlayerState.run(userId, JSON.stringify(state), new Date(at).toISOString());
+  },
 });
 
 // ── error handling ──────────────────────────────────────────────────────

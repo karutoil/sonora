@@ -349,13 +349,44 @@ function scheduleEnd(code) {
     if (!hub.has(code)) return;
     const fresh = getRoomRow(code);
     if (!fresh || fresh.endedAt) return;
-    const atEnd = derivePlayhead(parseRoomState(fresh) ?? {}, Date.now());
+    const stored = parseRoomState(fresh) ?? {};
+    const atEnd = derivePlayhead(stored, Date.now());
     if (!atEnd.ended) {
       if (!atEnd.playing) return; // paused or advanced in the meantime
       scheduleEnd(code); // the timer fired a hair early
       return;
     }
-    publish(code, 'state', snapshotFor(fresh, { userId: null }));
+    // A room that was playing when it reached the end carries itself to the
+    // next track. derivePlayhead() reports `playing: false` at the end, so the
+    // *stored* flag is what says the clock was running. Without this advance a
+    // room whose host audio never loops — public/rooms.js pauses the element at
+    // an ended snapshot — sat on a finished track forever with the rest of the
+    // queue unplayed.
+    if (!atEnd.queue.length) return; // an empty queue has nothing to advance to
+    if (!stored.playing) {
+      publish(code, 'state', snapshotFor(fresh, { userId: null }));
+      return;
+    }
+    const now = Date.now();
+    const state = {
+      ...stored,
+      queue: [...atEnd.queue],
+      index: atEnd.index,
+      positionMs: atEnd.positionMs,
+      anchorAt: now,
+      playing: atEnd.playing,
+      // No account moved the playhead: the clock did.
+      updatedBy: null,
+    };
+    // The same modulo wrap a `next` command uses, so the last track returns to
+    // the first (and a one-track queue repeats) rather than stopping.
+    jumpTo(state, (atEnd.index + 1) % atEnd.queue.length, now);
+    // Bump the revision like any other accepted command so a racing client
+    // `next {auto:true}` formed on the old revision is STALE instead of
+    // advancing a second track.
+    updateRoomState(code, { state, rev: fresh.rev + 1, updatedAt: nowIso() });
+    publish(code, 'state', snapshotFor(getRoomRow(code), { userId: null }));
+    scheduleEnd(code);
   }, delay);
   entry.endTimer.unref?.();
 }

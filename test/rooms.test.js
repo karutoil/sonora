@@ -789,14 +789,15 @@ test('the stream opens with a snapshot and pushes every accepted command', async
   ac.abort();
 });
 
-test('a track that reaches its end without a command is broadcast as ended', async () => {
-  // `ended` is derived from the duration, so no command is needed to reach it —
-  // but nothing used to *say* so. Clients kept their last `playing: true`
-  // snapshot and their target position walked past the end forever, which made
-  // an un-advanced room restart and jump once a second while the badge still
-  // said "Live". A two-second track nobody touches is the whole test.
+test('a track that reaches its end without a command advances the room', async () => {
+  // The server owns the clock, so it carries the room across the track
+  // boundary: when a playing room's derived playhead reaches the end with
+  // nobody commanding, the end timer advances to the next track, bumps rev and
+  // pushes the new state to subscribers — instead of leaving the room stalled
+  // on an ended track forever when the host's audio never loops.
   const { body: room } = await create(ana, {
-    queue: [TRACK('kJQP7kiw5Fk', 'Very Short', 2)], positionMs: 0, playing: true,
+    queue: [TRACK('kJQP7kiw5Fk', 'Very Short', 2), TRACK('dQw4w9WgXcQ', 'After', 200)],
+    index: 0, positionMs: 0, playing: true,
   });
   const res = await fetch(`${BASE}/api/rooms/${room.code}/events`, { headers: { cookie: ana.header() } });
   assert.equal(res.status, 200);
@@ -804,13 +805,15 @@ test('a track that reaches its end without a command is broadcast as ended', asy
   const decoder = new TextDecoder();
   const state = { buf: '' };
   assert.ok(await readUntil(reader, decoder, state, 'event: snapshot'), 'opens with a snapshot');
-  assert.ok(await readUntil(reader, decoder, state, 'event: state', 8000), 'the derived end is pushed');
-  const ended = [...state.buf.matchAll(/event: state\ndata: (.+)\n/g)]
+  assert.ok(await readUntil(reader, decoder, state, 'event: state', 8000), 'the boundary advance is pushed');
+  const advanced = [...state.buf.matchAll(/event: state\ndata: (.+)\n/g)]
     .map((m) => JSON.parse(m[1])).at(-1);
-  assert.ok(ended, 'the frame carries JSON');
-  assert.equal(ended.ended, true, 'and says the track ended');
-  assert.equal(ended.playing, false, 'the playhead is not still running');
-  assert.equal(ended.positionMs, 2000, 'the position is the duration, not 202s of arithmetic');
+  assert.ok(advanced, 'the frame carries JSON');
+  assert.equal(advanced.index, 1, 'the room moved to the next track');
+  assert.equal(advanced.track.videoId, 'dQw4w9WgXcQ');
+  assert.equal(advanced.playing, true, 'and is playing it from the start');
+  assert.equal(advanced.rev, room.rev + 1, 'the automatic advance bumps the revision');
+  assert.ok(advanced.positionMs < 1000, `near the start of the new track (${advanced.positionMs})`);
   await reader.cancel().catch(() => {});
 });
 

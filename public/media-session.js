@@ -116,9 +116,14 @@ export function artwork(art, base) {
   // avif. A MediaMetadata entry whose declared type disagrees with the bytes is
   // dropped silently by iOS, exactly like a wrong `sizes` — and an absent type
   // just lets the fetcher sniff the truth.
-  return ART_CDN.test(String(art))
-    ? [{ src, sizes: ART_SIZE }]
-    : [{ src }];
+  if (!ART_CDN.test(String(art))) return [{ src }];
+  // A sharper entry for the lock screen and CarPlay: the hi route serves
+  // maxresdefault (1280x720) but can fall back to smaller stills, so it
+  // declares no size rather than one that might be wrong.
+  const hi = artSrc(art, base, { hi: true });
+  return hi && hi !== src
+    ? [{ src, sizes: ART_SIZE }, { src: hi }]
+    : [{ src, sizes: ART_SIZE }];
 }
 
 /**
@@ -254,9 +259,15 @@ export function createMediaSession({
           ms.metadata = new MediaMetadata({
             title: t.title || t.videoId || 'Unknown',
             artist: t.channel || '',
-            album: 'sonora',
+            // The real album when the track has one. A fixed brand string here
+            // showed on the lock screen and in CarPlay as a fake album name.
+            album: t.album || '',
             artwork: art,
           });
+          // A new track must always publish its position: with the old values
+          // kept, a track of identical length near the same offset was deduped.
+          lastPos = -1;
+          lastDur = -1;
           // Warm the HTTP cache. iOS fetches artwork lazily, and the moment the
           // screen locks is the worst possible time for a cold fetch.
           if (art[0] && warmArtwork && art[0].src !== lastWarm) {

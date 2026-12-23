@@ -144,8 +144,14 @@ test('sync publishes title, artist, album, artwork and playback state', () => {
 
   assert.equal(calls.metadata.title, 'Never Gonna Give You Up');
   assert.equal(calls.metadata.artist, 'Rick Astley');
-  assert.equal(calls.metadata.album, 'sonora');
-  assert.equal(calls.metadata.artwork.length, 1);
+  // The track's own album, or blank: a fixed brand string showed on the lock
+  // screen and in CarPlay as a fake album name. This fixture has no album.
+  assert.equal(calls.metadata.album, '');
+  // The exact 320x180 still, plus the sharper hi route for the lock screen and
+  // CarPlay. The hi entry declares no size: its fallbacks can be smaller.
+  assert.equal(calls.metadata.artwork.length, 2);
+  assert.equal(calls.metadata.artwork[1].sizes, undefined);
+  assert.match(calls.metadata.artwork[1].src, /\?hi=1$/);
   assert.equal(calls.playbackState, 'playing');
 });
 

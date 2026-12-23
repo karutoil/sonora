@@ -209,13 +209,17 @@ test('every moment the category can be lost re-sends it', () => {
 test('an interrupted session is resumed, not just re-claimed', () => {
   // iOS pauses the element without telling the page; a transport that shows
   // "playing" over silence is worse than an honest pause.
-  const resume = near(APP, 'function resumeAfterInterruption', 1400);
-  assert.match(resume, /claimAudioSession\(\)/);
+  const resume = near(APP, 'function resumeAfterInterruption', 2400);
+  // A forced repair, not the cheap claim: after an interruption WebKit can hold
+  // a stale category the claim cannot see, and the resume would play silently.
+  assert.match(resume, /repairAudioSession\(\{ force: true \}\)/);
   assert.match(resume, /audio\.play\(\)/);
   assert.match(resume, /state\.playing = false/, 'a refused resume must not lie');
-  // A bounded retry count: the watchdog below re-arms the intent on every
-  // refusal, so an interruption that never ends must not retry forever.
+  // Bounded retries: the watchdog below re-arms the intent on every refusal, so
+  // an interruption that never ends must not retry forever. The bound is a time
+  // window, so one long call cannot exhaust it by attempt count.
   assert.match(resume, /state\.resumeAttempts/, 'an endless resume loop');
+  assert.match(resume, /state\.resumeSince/, 'the resume bound must be a time window');
 
   // A pause that arrives while the screen is off was iOS (a call, Siri), not
   // the user — unless the user pressed pause on the lock screen itself, which

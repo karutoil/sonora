@@ -21,7 +21,7 @@
 // build a worker reports, so the worker reports one — a hash of its own bytes,
 // which changes exactly when the browser decides this is a new build (see
 // buildId()).
-const VERSION = 'v28';
+const VERSION = 'v29';
 const SHELL_CACHE = `sonora-shell-${VERSION}`;
 const RUNTIME_CACHE = `sonora-runtime-${VERSION}`;
 // Install precaches into this cache; activate promotes it into SHELL_CACHE.

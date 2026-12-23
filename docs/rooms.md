@@ -129,10 +129,17 @@ reaches the end of *its* file first, and refusing that one advance would wedge a
 room at every track boundary. A user-initiated skip obeys the room's control
 policy.
 
-The end is also *broadcast*: when the derived playhead crosses `duration` with
-nobody commanding, the room pushes a `state` frame with `ended: true` and
-`playing: false`. Clients clamp their own position to the duration, so a room
-nobody advances pauses at its end instead of looping.
+The end is also *driven by the server*: when the derived playhead crosses
+`duration` (or the unknown-duration ceiling) while the room is playing and
+nobody commands, the room advances to the next track itself — the same
+`(index + 1) % queue.length` wrap a `next` command uses — persists the new
+state, bumps `rev`, pushes a `state` frame, and re-arms the end timer for the
+new track. A paused room, an ended room, or an empty queue is left alone. That
+is what keeps a room moving when the host's audio never loops (it is paused by
+the client at an ended snapshot, buffering, or merely behind the server clock).
+Because the advance bumps `rev`, a client `next {auto:true}` that raced it is
+`409 STALE` and cannot skip a second track. Clients clamp their own position to
+the duration.
 
 ### Commands and revision
 
@@ -375,10 +382,11 @@ calibrated its offset computes `positionMs + (serverNow − at)` while playing.
 `GET /events` sends one `snapshot` immediately (the same object as `/state`,
 including `members`), then:
 
-- `state` — a new snapshot on every command, and one when the derived playhead
-  reaches the end of the track (`ended: true`, `playing: false`). The frame is
-  built per viewer, so each subscriber gets the shape it would have fetched
-  itself (`joined` for its own account, no roster for a guest)
+- `state` — a new snapshot on every command, and one when the room advances
+  itself at the end of a playing track (the next track, `playing: true`, with
+  `rev` incremented). The frame is built per viewer, so each subscriber gets the
+  shape it would have fetched itself (`joined` for its own account, no roster for
+  a guest)
 - `members` — the roster after a join/leave/connect/disconnect, as
   `{ members, guests, listeners }`; guests receive the same event with
   `members: []` and the counts
@@ -457,9 +465,13 @@ audio access.
 ## Tests
 
 - `test/rooms.test.js` — HTTP: create/join, the private gate, invites, control
-  policy, revision conflicts, end-of-track, the SSE stream, the clock endpoint,
-  and the guest boundary (queued tracks only, `queue-add` and nothing else, no
-  roster, no cross-site cookie reuse).
+  policy, revision conflicts, end-of-track auto-advance, the SSE stream, the
+  clock endpoint, and the guest boundary (queued tracks only, `queue-add` and
+  nothing else, no roster, no cross-site cookie reuse).
+- `test/rooms-advance.test.js` — in-process with stubbed end timers: a playing
+  room advances to the next track (and wraps) when its track ends without a
+  command, bumps `rev`, re-arms the timer, leaves paused/ended/empty rooms
+  alone, and makes a racing client `next {auto:true}` STALE.
 - `test/rooms-browser.test.js` — real Chromium sessions (skipped when Chromium is
   not installed): two people hear the same second across pause, seek and a track
   change; a stranger meets the private wall; a guest needs exactly one click,

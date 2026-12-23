@@ -277,6 +277,9 @@ const state = {
   // Account security is read fresh on every visit: a device revoked on a phone
   // must disappear from the laptop the next time it is opened.
   security: { data: null, loading: false, error: null, busy: null },
+  // OpenSubsonic app password: `issued` holds a freshly minted password for
+  // this view only (it is never retrievable again from the server).
+  subsonic: { data: null, issued: null, busy: false },
   // Listen Together (public/rooms.js, docs/rooms.md). `room` is the snapshot
   // while this device is following a shared playhead; `roomMembers` is the live
   // roster; `roomDriftMs` is local time minus the room's, so "synced" is a
@@ -795,6 +798,14 @@ function applyRoute({ page, collection, mood = null }, { scroll = false, scrollT
   state.collection = collection;
   closeMenus({ restoreFocus: false });
   render();
+  // Native-style page entrance. CSS-only (see .route-enter in app.css) so the
+  // render above stays synchronous; restarting the class replays it per route.
+  const pageRoot = $('page-root');
+  if (pageRoot) {
+    pageRoot.classList.remove('route-enter');
+    void pageRoot.offsetWidth;
+    pageRoot.classList.add('route-enter');
+  }
   document.title = pageTitle();
   const announcer = $('route-announcer');
   if (announcer) announcer.textContent = document.title.replace(' · sonora', '');
@@ -2823,8 +2834,11 @@ function log(kind, extra = {}) {
 
 function logSkipIfEarly() {
   if (state.startedAt == null) return;
-  const played = (Date.now() - state.startedAt) / 1000;
-  const dur = Number.isFinite(audio.duration) ? audio.duration : null;
+  // While streaming, startedAt and audio.duration describe the whole stream,
+  // not the track: use the track-mapped playhead and length instead.
+  const played = state.streaming ? playerPosition() : (Date.now() - state.startedAt) / 1000;
+  const rawDur = state.streaming ? playerDuration() : audio.duration;
+  const dur = Number.isFinite(rawDur) && rawDur > 0 ? rawDur : null;
   if (played < 30 || (dur && dur > 30 && played / dur < 0.2)) {
     log('skip', { positionMs: Math.round(played * 1000) });
   }
@@ -3072,6 +3086,20 @@ function warmNext() {
     if (state.queue[state.index + 1]?.videoId !== nxt.videoId) return;
     fetch(`/api/warm/${encodeURIComponent(nxt.videoId)}`, {
       method: 'POST', credentials: 'same-origin', keepalive: true,
+    }).then((r) => {
+      // Server-side warm done: also prime the browser's HTTP cache with the
+      // first chunk (the same 1 MiB range the media element asks for first),
+      // so a track change on a locked phone starts from cache rather than a
+      // cold request. Skipped on metered/slow links and when the queue moved.
+      if (!r.ok || state.queue[state.index + 1]?.videoId !== nxt.videoId) return;
+      // While hidden the queue stream owns the boundary (public/queue-stream.js);
+      // a per-track fetch there is wasted bytes and looks like a handback.
+      if (state.streaming || document.visibilityState === 'hidden') return;
+      const conn = navigator.connection;
+      if (conn?.saveData || /(^|-)2g$/.test(conn?.effectiveType ?? '')) return;
+      return fetch(`/api/stream/${nxt.videoId}`, {
+        credentials: 'same-origin', headers: { Range: 'bytes=0-1048575' },
+      }).then((res) => res.arrayBuffer());
     }).catch(() => {});
   }, 400);
 }
@@ -3251,6 +3279,28 @@ function leaveStation() {
   state.stationQueue = null;
 }
 
+/**
+ * End the queue stream because the per-track player is taking over (playIndex).
+ *
+ * Leaving silently used to strand the server session until the idle sweeper
+ * (stacking toward the per-user cap) and left no trace in the wire log of why
+ * the stream ended: close it and say so, like leaveQueueStream does.
+ */
+function dropStreamFor(t, i) {
+  const live = state.streaming;
+  try {
+    fetch(streamSrc(live.token, 0), { method: 'DELETE', credentials: 'same-origin', keepalive: true }).catch(() => {});
+  } catch { /* leaving must never throw */ }
+  clientReport('live-leave', { reason: 'play-index', track: t.videoId, index: i });
+  clearTimeout(state.streamWatch);
+  state.streamWatch = null;
+  state.streaming = null;
+  state.streamTrack = null;
+  state.streamOffsetMs = 0;
+  state.streamDurationMs = 0;
+  audio.loop = true;
+}
+
 function playIndex(i, { resumeMs = 0, claim = false, queueChanged = false } = {}) {
   const t = state.queue[i];
   if (!t) { state.ending = false; return; }
@@ -3263,12 +3313,7 @@ function playIndex(i, { resumeMs = 0, claim = false, queueChanged = false } = {}
   // A deliberate source change ends the queue stream, if one was playing: this
   // is the per-track player taking over (that is how the page leaves the stream
   // on the way back in, and how a lock-screen skip leaves it while hidden).
-  if (state.streaming) {
-    state.streaming = null;
-    state.streamTrack = null;
-    state.streamOffsetMs = 0;
-    audio.loop = true;
-  }
+  if (state.streaming) dropStreamFor(t, i);
   const claimUndo = claim ? { hasPlayed: state.hasPlayed, blocked: state.sessionBlocked } : null;
   state.index = i;
   state.startedAt = null;
@@ -3474,7 +3519,7 @@ function userPlayIntent() {
   state.userPause = false;
   state.resumeOnVisible = false;
   state.resumeWanted = false;
-  state.resumeAttempts = 0;
+  state.resumeAttempts = 0; state.resumeSince = 0;
   state.failures = 0;
   if (state.streamBlocked !== 'not-supported') {
     state.streamBlocked = false;
@@ -3575,7 +3620,7 @@ function playPause() {
     // after the listener stopped it on purpose.
     state.resumeOnVisible = false;
     state.resumeWanted = false;
-    state.resumeAttempts = 0;
+    state.resumeAttempts = 0; state.resumeSince = 0;
     audio.pause();
     state.playing = false;
   }
@@ -4306,6 +4351,30 @@ function openNow(tab = null, trigger = null) {
 
 function closeNow() { closeOverlay('now-overlay'); }
 
+/**
+ * A light system haptic. iOS ignores navigator.vibrate, but since iOS 17.4
+ * toggling a `<input type="checkbox" switch>` through its <label> plays the
+ * system switch haptic. Must run inside a user gesture; silent elsewhere.
+ */
+let hapticLabel = null;
+function haptic() {
+  try {
+    if (navigator.vibrate) { navigator.vibrate(8); return; }
+    if (!hapticLabel) {
+      hapticLabel = document.createElement('label');
+      hapticLabel.setAttribute('aria-hidden', 'true');
+      hapticLabel.style.cssText = 'position:fixed;width:1px;height:1px;overflow:hidden;opacity:0;pointer-events:none;left:-9px;top:-9px';
+      const input = document.createElement('input');
+      input.type = 'checkbox';
+      input.setAttribute('switch', '');
+      input.tabIndex = -1;
+      hapticLabel.append(input);
+      document.body.append(hapticLabel);
+    }
+    hapticLabel.click();
+  } catch { /* decoration only */ }
+}
+
 function openDrawer(trigger = document.activeElement) {
   drawerHtml();
   openOverlay('drawer-overlay', trigger);
@@ -4416,25 +4485,59 @@ function bindSheetSwipe() {
     if (e.touches.length !== 1 || $('now-overlay').hidden) return;
     const scroller = e.target.closest('.np-scroll');
     if (scroller && scroller.scrollTop > 0) return;
-    sheetDrag = { y: e.touches[0].clientY, dy: 0 };
+    sheetDrag = { y: e.touches[0].clientY, dy: 0, t: performance.now(), lastY: e.touches[0].clientY, lastT: performance.now(), v: 0 };
+    el.style.transition = '';
   }, { passive: true });
   el.addEventListener('touchmove', (e) => {
     if (!sheetDrag) return;
-    sheetDrag.dy = Math.max(0, e.touches[0].clientY - sheetDrag.y);
+    const y = e.touches[0].clientY;
+    const t = performance.now();
+    // Instantaneous velocity (px/ms) over the last move, so a flick counts.
+    if (t > sheetDrag.lastT) sheetDrag.v = (y - sheetDrag.lastY) / (t - sheetDrag.lastT);
+    sheetDrag.lastY = y;
+    sheetDrag.lastT = t;
+    sheetDrag.dy = Math.max(0, y - sheetDrag.y);
     if (sheetDrag.dy > 6) {
       el.classList.add('dragging');
       el.style.transform = `translateY(${Math.round(sheetDrag.dy * 0.92)}px)`;
+      // Drag progress for the overlay (0 → 1); CSS may fade the scrim with it.
+      $('now-overlay').style.setProperty('--sheet-drag', String(Math.min(1, sheetDrag.dy / (innerHeight || 800))));
       if (e.cancelable) e.preventDefault();
     }
   }, { passive: false });
-  el.addEventListener('touchend', () => {
+  const end = (cancelled) => {
     if (!sheetDrag) return;
-    const dy = sheetDrag.dy;
+    const { dy, v } = sheetDrag;
     sheetDrag = null;
     el.classList.remove('dragging');
+    $('now-overlay').style.removeProperty('--sheet-drag');
+    // Native sheets dismiss on distance OR on a downward flick.
+    const dismiss = !cancelled && (dy > 110 || (dy > 24 && v > 0.5));
+    const reduce = matchMedia('(prefers-reduced-motion: reduce)').matches;
+    if (dismiss) {
+      haptic();
+      if (reduce) { el.style.transform = ''; closeNow(); return; }
+      el.style.transition = 'transform .22s cubic-bezier(.3,0,.8,.15)';
+      el.style.transform = 'translateY(100%)';
+      let done = false;
+      const finish = () => {
+        if (done) return;
+        done = true;
+        el.style.transition = '';
+        el.style.transform = '';
+        closeNow();
+      };
+      el.addEventListener('transitionend', finish, { once: true });
+      setTimeout(finish, 300); // transitionend is not guaranteed
+      return;
+    }
+    // Spring back instead of snapping.
+    el.style.transition = reduce ? '' : 'transform .35s cubic-bezier(.2,.9,.3,1)';
     el.style.transform = '';
-    if (dy > 110) closeNow();
-  });
+  };
+  el.addEventListener('touchend', () => end(false));
+  // A system gesture or alert can steal the touch: never leave the sheet stuck.
+  el.addEventListener('touchcancel', () => end(true));
 }
 
 // ── context menu ────────────────────────────────────────────────────────
@@ -4561,7 +4664,12 @@ async function loadSecurity() {
   state.security.error = null;
   if (state.page === 'security') render();
   try {
-    state.security.data = await api('/api/auth/security');
+    const [sec, sub] = await Promise.all([
+      api('/api/auth/security'),
+      api('/api/subsonic').catch(() => null),
+    ]);
+    state.security.data = sec;
+    state.subsonic.data = sub;
   } catch (err) {
     state.security.error = err.message;
   } finally {
@@ -4607,6 +4715,7 @@ function securityPage() {
       ${securityPasskeys(d, caps)}
       ${securityDevices(d)}
     </div>
+    ${securitySubsonic()}
     ${securityDanger(d)}</div>`;
 }
 
@@ -4675,6 +4784,41 @@ function securityDevices(d) {
     <div class="sec-card-body">${rows}
       <button class="secondary-btn sec-add" data-action="revoke-others" ${list.length < 2 ? 'disabled' : ''}>
         ${icon('shield', 'sm')} Sign out every other device</button>
+    </div>
+  </section>`;
+}
+
+// Native players (Amperfy, substreamer, play:Sub, …) speak OpenSubsonic. They
+// sign in with a separate app password, never the account passphrase.
+function securitySubsonic() {
+  const sub = state.subsonic;
+  const d = sub.data;
+  if (!d) return '';
+  const server = location.origin;
+  const issued = sub.issued;
+  const field = (label, value, copy) => `<div class="sec-row">
+      <div><div class="sec-name">${esc(label)}</div><div class="sec-meta"><code>${esc(value)}</code></div></div>
+      ${copy ? `<button class="secondary-btn" data-action="subsonic-copy" data-value="${esc(value)}">Copy</button>` : ''}
+    </div>`;
+  const status = issued
+    ? `<p class="form-desc"><strong>Copy this password now.</strong> It will not be shown again.</p>
+       ${field('App password', issued, true)}`
+    : `<p class="form-desc">${d.enabled
+      ? `An app password is active (created ${esc(new Date(d.createdAt).toLocaleString())}).`
+      : 'No app password yet. Create one to sign in from a native app.'}</p>`;
+  return `<section class="sec-card" aria-labelledby="sec-subsonic-title">
+    <div class="sec-card-head"><div>
+      <h2 id="sec-subsonic-title">Native apps (Subsonic)</h2>
+      <p>Use a Subsonic/OpenSubsonic player such as Amperfy for lock screen, CarPlay and offline playback. Add a server with these details. Apps that ask for an API key take the app password.</p>
+    </div></div>
+    <div class="sec-card-body">
+      ${field('Server URL', server, true)}
+      ${field('Username', d.username, true)}
+      ${status}
+      <div class="form-actions">
+        <button class="play-btn" data-action="subsonic-issue" ${sub.busy ? 'disabled' : ''}>${d.enabled ? 'New app password' : 'Create app password'}</button>
+        ${d.enabled ? `<button class="secondary-btn" data-action="subsonic-revoke" ${sub.busy ? 'disabled' : ''}>Revoke</button>` : ''}
+      </div>
     </div>
   </section>`;
 }
@@ -5580,10 +5724,12 @@ document.addEventListener('click', async (e) => {
         break;
       }
       claimSession();
+      haptic();
       if (playerPosition() > 3) { seekTo(0); return; }
       nextTrack({ back: true, userInitiated: true });
       break;
     case 'next':
+      haptic();
       if (rooms.active) { rooms.command('next'); break; }
       nextTrack({ userInitiated: true });
       break;
@@ -5753,6 +5899,54 @@ document.addEventListener('click', async (e) => {
     case 'passkey-login':
       await signInWithPasskey();
       break;
+
+    // ── native apps (Subsonic) ──
+    case 'subsonic-copy':
+      navigator.clipboard?.writeText(d.value ?? '')
+        .then(() => notify('Copied', 'info'))
+        .catch(() => notify('Copy failed — select the text instead.', 'error'));
+      break;
+    case 'subsonic-issue': {
+      if (state.subsonic.data?.enabled && !(await ask({
+        title: 'Replace the app password?',
+        text: 'Apps signed in with the current one will stop working until you enter the new password.',
+        confirmLabel: 'Replace',
+      }))) break;
+      state.subsonic.busy = true;
+      render();
+      try {
+        const r = await api('/api/subsonic/password', { method: 'POST' });
+        state.subsonic.issued = r.password;
+        state.subsonic.data = { ...(state.subsonic.data ?? {}), enabled: true, createdAt: r.createdAt, username: r.username };
+      } catch (err) {
+        notify(err.message, 'error');
+      } finally {
+        state.subsonic.busy = false;
+        render();
+      }
+      break;
+    }
+    case 'subsonic-revoke': {
+      if (!(await ask({
+        title: 'Revoke the app password?',
+        text: 'Every native app signed in with it is signed out immediately.',
+        confirmLabel: 'Revoke', danger: true,
+      }))) break;
+      state.subsonic.busy = true;
+      render();
+      try {
+        await api('/api/subsonic/password', { method: 'DELETE' });
+        state.subsonic.issued = null;
+        state.subsonic.data = { ...(state.subsonic.data ?? {}), enabled: false, createdAt: null };
+        notify('App password revoked', 'info');
+      } catch (err) {
+        notify(err.message, 'error');
+      } finally {
+        state.subsonic.busy = false;
+        render();
+      }
+      break;
+    }
 
     // ── account & security ──
     case 'security-refresh':
@@ -7701,15 +7895,112 @@ function seekStreamTo(seconds) {
   repairAudioSession({ force: true });
   audio.src = streamSrc(live.token, atMs, state.streamSeekNonce);
   audio.play().catch(() => {});
-  nowPlaying.sync({ force: true });
+  nowPlaying.sync({ metadata: true, force: true });
   updatePlayer();
   clientReport('live-seek', { atMs, offsetMs, k: state.streamSeekNonce });
+}
+
+/**
+ * "Next" while the queue stream plays: move to the plan's next track inside the
+ * same session (a seek), the twin of `previoustrack`'s seekStreamTo(0).
+ *
+ * The alternative, nextTrack() → playIndex(), cold-loads a per-track source,
+ * which a locked page usually cannot start — and under shuffle it jumped to a
+ * random track the stream never meant to play (production 2026-12-22: index
+ * 11 → 19, then silence until the phone was unlocked). The stream plays its plan
+ * in order, so the plan's next entry is what "next" means here.
+ *
+ * Returns false when there is no usable next entry; the caller falls back.
+ */
+function skipWithinStream() {
+  const live = state.streaming;
+  const tracks = live?.tracks;
+  if (!Array.isArray(tracks) || !tracks.length) return false;
+  const nowId = state.streamTrack ?? current()?.videoId;
+  const from = tracks.findIndex((x) => x?.videoId === nowId);
+  if (from < 0) return false;
+  for (let step = 1; step < tracks.length; step += 1) {
+    const cand = tracks[(from + step) % tracks.length];
+    if (!((Number(cand?.durationMs) || 0) > 0)) continue;
+    const qi = state.queue.findIndex((x) => x.videoId === cand.videoId);
+    if (qi < 0) continue;
+    logSkipIfEarly();
+    state.index = qi;
+    seekStreamTo(0);
+    // seekStreamTo presets streamTrack, so applyStreamPosition never sees this
+    // boundary: stamp and log the new track here.
+    state.startedAt = Date.now();
+    log('start');
+    announceNowPlaying(current());
+    warmNext();
+    maybeExtendStation();
+    return true;
+  }
+  return false;
 }
 
 audio.loop = true;
 audio.volume = state.volume;
 audio.muted = state.muted;
 bindSheetSwipe();
+bindPullToRefresh();
+
+/**
+ * Native-style pull-to-refresh on the main scroller (touch only). Root
+ * overscroll is disabled for the shell, so this draws its own indicator and
+ * reloads the page's data in place: no document reload, so audio is untouched.
+ */
+function bindPullToRefresh() {
+  const scroller = $('main-scroll');
+  if (!scroller || !('ontouchstart' in window)) return;
+  const spinner = document.createElement('div');
+  spinner.className = 'ptr-indicator';
+  spinner.setAttribute('aria-hidden', 'true');
+  scroller.prepend(spinner);
+  let pull = null;
+  let busy = false;
+  const THRESHOLD = 70;
+  scroller.addEventListener('touchstart', (e) => {
+    if (busy || e.touches.length !== 1 || scroller.scrollTop > 0) return;
+    if (!$('now-overlay').hidden) return;
+    pull = { y: e.touches[0].clientY, dy: 0 };
+  }, { passive: true });
+  scroller.addEventListener('touchmove', (e) => {
+    if (!pull) return;
+    pull.dy = Math.max(0, e.touches[0].clientY - pull.y);
+    if (scroller.scrollTop > 0) { pull = null; spinner.style.cssText = ''; return; }
+    const d = Math.min(pull.dy * 0.5, 90);
+    spinner.style.transform = `translate(-50%, ${d}px) rotate(${d * 4}deg)`;
+    spinner.style.opacity = String(Math.min(1, d / (THRESHOLD * 0.5)));
+    spinner.classList.toggle('armed', pull.dy * 0.5 >= THRESHOLD * 0.5);
+  }, { passive: true });
+  const end = async () => {
+    if (!pull) return;
+    const go = pull.dy * 0.5 >= THRESHOLD * 0.5;
+    pull = null;
+    if (!go) { spinner.style.cssText = ''; spinner.classList.remove('armed'); return; }
+    busy = true;
+    haptic();
+    spinner.classList.add('spinning');
+    spinner.style.transform = 'translate(-50%, 40px)';
+    try {
+      await Promise.all([
+        loadLikes().catch(() => {}),
+        loadDislikes().catch(() => {}),
+        loadPlaylists().catch(() => {}),
+        api('/api/recent').then((r) => { if (Array.isArray(r?.tracks)) state.home.recent = r.tracks; }).catch(() => {}),
+        state.page === 'station' ? loadStation({ force: true, silent: true }).catch(() => {}) : null,
+      ]);
+      await render();
+    } finally {
+      busy = false;
+      spinner.classList.remove('spinning', 'armed');
+      spinner.style.cssText = '';
+    }
+  };
+  scroller.addEventListener('touchend', end);
+  scroller.addEventListener('touchcancel', () => { pull = null; spinner.style.cssText = ''; });
+}
 
 // boot() runs once at the very end of this module (after `nowPlaying` exists).
 // Calling it here as well made every boot request, render and session restore
@@ -7773,7 +8064,7 @@ const nowPlaying = createMediaSession({
       state.userPause = true;
       state.resumeOnVisible = false;
       state.resumeWanted = false;
-      state.resumeAttempts = 0;
+      state.resumeAttempts = 0; state.resumeSince = 0;
       state.switching = false;
       state.playing = false;
       state.playIntentAt = null;
@@ -7832,6 +8123,11 @@ const nowPlaying = createMediaSession({
     },
     nexttrack: () => {
       if (rooms.active) { rooms.command('next'); return; }
+      // Stay inside the queue stream, like previoustrack: a cold per-track load
+      // is the transition a locked page usually cannot start.
+      // Claim only on success: the fallback playIndex snapshots the claim to
+      // roll it back if the cold load is refused.
+      if (state.streaming && skipWithinStream()) { claimSession(); return; }
       nextTrack({ userInitiated: true });
     },
   },
@@ -8070,7 +8366,7 @@ audio.addEventListener('playing', () => {
   state.userPause = false;
   state.resumeOnVisible = false;
   state.resumeWanted = false;
-  state.resumeAttempts = 0;
+  state.resumeAttempts = 0; state.resumeSince = 0;
   // A track that starts while the screen is off is the one case nothing else
   // can rescue: there is no gesture, no visibility change and no event that
   // says the audio session went stale. Repair it here (rate-limited inside the
@@ -8212,6 +8508,51 @@ function noteStreamStall() {
 audio.addEventListener('waiting', noteStreamStall);
 audio.addEventListener('stalled', noteStreamStall);
 
+// The per-track twin of the stream stall above. A network drop mid-track (a
+// cell handoff, a lift, a tunnel) leaves WebKit at readyState 2 with
+// `paused === false` and no `error`, so neither the error handler nor the
+// interruption net (which only acts on `audio.paused`) ever sees it. Mark the
+// stall here; the 10 s interval and the `online` event below reload the same
+// element at the same position (no gesture needed on an element that is
+// already in an active media session).
+let trackStallSince = 0;
+function noteTrackStall() {
+  if (state.streaming || audio.paused || state.userPause || state.switching) return;
+  if (!trackStallSince) trackStallSince = Date.now();
+}
+function clearTrackStall() { trackStallSince = 0; }
+audio.addEventListener('waiting', noteTrackStall);
+audio.addEventListener('stalled', noteTrackStall);
+audio.addEventListener('playing', clearTrackStall);
+audio.addEventListener('pause', clearTrackStall);
+audio.addEventListener('progress', () => { if (audio.readyState >= 3) clearTrackStall(); });
+
+/** Reload the current track at the playhead. Returns whether it acted. */
+function recoverTrackStall({ minMs = 8_000 } = {}) {
+  if (rooms.active || state.streaming || state.userPause || audio.paused) return false;
+  if (!trackStallSince || Date.now() - trackStallSince < minMs) return false;
+  const t = current();
+  if (!t?.videoId) return false;
+  trackStallSince = 0;
+  const atMs = Math.max(0, Math.round((Number(audio.currentTime) || 0) * 1000));
+  clientReport('track-stalled', { readyState: audio.readyState, atMs });
+  state.pendingResumeMs = atMs;
+  state.sourceStarted = false;
+  state.lastTime = 0;
+  repairAudioSession({ force: true });
+  audio.src = `/api/stream/${t.videoId}?r=${Date.now()}`;
+  audio.play().catch(() => {
+    if (document.visibilityState === 'hidden' && !state.userPause) state.resumeWanted = true;
+  });
+  return true;
+}
+// Coming back online is the earliest honest moment to retry; don't wait for
+// the next 10 s tick (which a locked page may not get promptly anyway).
+addEventListener('online', () => {
+  if (audio.readyState < 3 && !audio.paused && !trackStallSince) trackStallSince = Date.now();
+  recoverTrackStall({ minMs: 0 });
+});
+
 document.addEventListener('visibilitychange', () => {
   // Locking the phone is the moment the audio session can be lost with nothing
   // to report it, so repair the category on the way out and on the way back in
@@ -8299,10 +8640,19 @@ function resumeAfterInterruption() {
   // Bounded retries. The watchdog re-arms `resumeWanted` on every refusal, so
   // an interruption that never ends (a call that is still going, another app
   // that keeps the output) would otherwise retry for as long as the page lives.
+  // Bounded by time, not by count: every witness (statechange, visibility,
+  // pageshow, resume, the interval) counts as an attempt, so a count cap was
+  // exhausted by one long call. The window starts at the first attempt and is
+  // reset with the counter on `playing`.
   state.resumeAttempts = (state.resumeAttempts ?? 0) + 1;
-  if (state.resumeAttempts > 60) return;
+  if (state.resumeAttempts === 1 || !state.resumeSince) state.resumeSince = Date.now();
+  if (Date.now() - state.resumeSince > 15 * 60_000) return;
   state.playing = true;
-  claimAudioSession();
+  // After a real interruption WebKit can hold a stale category that the cheap
+  // claim cannot see (audio-session.js rule 3): the resumed element would play
+  // silently with `paused === false`. Force the repair; the ambient blip is
+  // inaudible here because nothing is playing yet.
+  repairAudioSession({ force: true });
   audio.play().catch(() => {
     if (!audio.paused) return;
     state.playing = false;
@@ -8390,6 +8740,7 @@ function watchStreamHealth() {
  */
 setInterval(() => {
   watchStreamHealth();
+  recoverTrackStall();
   if (document.visibilityState !== 'hidden') return;
   resumeIfInterrupted();
 }, 10_000);
@@ -8573,6 +8924,7 @@ async function toggleLike(videoId) {
   if (!videoId) return;
   const on = !state.liked.has(videoId);
   on ? state.liked.add(videoId) : state.liked.delete(videoId);
+  haptic();
   paintLike(videoId, on);
   notify(on ? 'Added to liked songs' : 'Removed from liked songs');
   try {
